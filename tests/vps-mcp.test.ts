@@ -454,4 +454,109 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     );
     expect(afterReplay.status).toBe(401);
   });
+
+  test("t.image attaches native MCP image content, validates magic bytes, and enforces per-script caps", async () => {
+    // 1x1 valid PNG (68 bytes)
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const pngPath = join(WORKSPACE, "pixel.png");
+    const txtPath = join(WORKSPACE, "not-an-image.png");
+    writeFileSync(pngPath, Buffer.from(pngBase64, "base64"));
+    writeFileSync(txtPath, "plain text pretending to be png", "utf8");
+
+    const imgApp = createVpsMcpApp(
+      loadConfig({
+        dataDir: join(TEST_ROOT, "img-data"),
+        authMode: "none",
+        targets: app.config.targets,
+      }),
+    );
+
+    try {
+      const mcpHeaders = {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      };
+
+      // 1. Initialize exposes server instructions mentioning AGENTS.md / skills / t.image
+      const initRes = await imgApp.handleFetch(
+        new Request("http://127.0.0.1:8790/mcp", {
+          method: "POST",
+          headers: mcpHeaders,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "test", version: "1.0" },
+            },
+          }),
+        }),
+      );
+      expect(initRes.status).toBe(200);
+      const initJson = (await initRes.json()) as { result: { instructions?: string } };
+      expect(initJson.result.instructions).toContain("AGENTS.md");
+      expect(initJson.result.instructions).toContain("t.image");
+
+      // 2. codemode_read returns text metadata + native MCP image block without dumping base64 in text
+      const imgRes = await imgApp.handleFetch(
+        new Request("http://127.0.0.1:8790/mcp", {
+          method: "POST",
+          headers: mcpHeaders,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "codemode_read",
+              arguments: {
+                code: `const info = await vps.target().image(${JSON.stringify(pngPath)}); return info;`,
+              },
+            },
+          }),
+        }),
+      );
+      expect(imgRes.status).toBe(200);
+      const imgJson = (await imgRes.json()) as {
+        result: {
+          isError?: boolean;
+          content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+        };
+      };
+      expect(imgJson.result.isError).toBeUndefined();
+      expect(imgJson.result.content.length).toBe(2);
+      expect(imgJson.result.content[0]!.type).toBe("text");
+      expect(imgJson.result.content[0]!.text).not.toContain(pngBase64);
+      const parsedMeta = JSON.parse(imgJson.result.content[0]!.text!);
+      expect(parsedMeta.attached).toBe(true);
+      expect(parsedMeta.mimeType).toBe("image/png");
+      expect(imgJson.result.content[1]).toEqual({
+        type: "image",
+        mimeType: "image/png",
+        data: pngBase64,
+      });
+
+      // 3. Non-image file with .png extension is rejected by magic bytes
+      const badRes = await imgApp.sandbox.run(
+        `return await vps.target().image(${JSON.stringify(txtPath)});`,
+        { readOnly: true },
+      );
+      expect(badRes.ok).toBe(false);
+      expect(badRes.error).toContain("Unsupported image format");
+      expect(badRes.images.length).toBe(0);
+
+      // 4. Exceeding max 4 images per script fails cleanly
+      const capRes = await imgApp.sandbox.run(
+        `for (let i = 0; i < 5; i++) { await vps.target().image(${JSON.stringify(pngPath)}); } return "ok";`,
+        { readOnly: true },
+      );
+      expect(capRes.ok).toBe(false);
+      expect(capRes.error).toContain("Exceeded max attached images");
+      expect(capRes.images.length).toBe(0);
+    } finally {
+      imgApp.close();
+    }
+  });
 });

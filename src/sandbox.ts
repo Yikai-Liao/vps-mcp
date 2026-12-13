@@ -7,7 +7,7 @@ import { type AppConfig } from "./config.ts";
 import { type ContextResolver } from "./context.ts";
 import { type DriveDataPlane } from "./gdrive.ts";
 import { type JobStatus, type JobSupervisor, type SpawnJobOptions } from "./jobs.ts";
-import { type TextEdit, type TransportRegistry } from "./transport.ts";
+import { type ImageMimeType, type TextEdit, type TransportRegistry } from "./transport.ts";
 
 /**
  * Isolated QuickJS-WASI Code Mode sandbox.
@@ -28,10 +28,18 @@ export interface SandboxDeps {
   drive: DriveDataPlane;
 }
 
+export interface AttachedImage {
+  path: string;
+  mimeType: ImageMimeType;
+  bytes: number;
+  dataBase64: string;
+}
+
 export interface SandboxResult {
   ok: boolean;
   output: string;
   logs: string[];
+  images: AttachedImage[];
   durationMs: number;
   truncated?: boolean;
   fullOutputPath?: string;
@@ -40,10 +48,13 @@ export interface SandboxResult {
 
 const MAX_CALLS_PER_SCRIPT = 64;
 const MAX_CONCURRENT_CALLS = 16;
+const MAX_IMAGES_PER_SCRIPT = 4;
+const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 
 const READ_ONLY_OPS = new Set([
   "targets.list",
   "target.read",
+  "target.image",
   "target.grep",
   "target.find",
   "target.agents",
@@ -94,6 +105,7 @@ function buildGuestBootstrap(readOnly: boolean): string {
     "  const base = {",
     "    name,",
     "    read: (path, opts) => __call(\"target.read\", { target: name, path, ...(opts || {}) }),",
+    "    image: (path, opts) => __call(\"target.image\", { target: name, path, ...(opts || {}) }),",
     "    grep: (pattern, path, opts) => __call(\"target.grep\", { target: name, pattern, path, ...(opts || {}) }),",
     "    find: (glob, path, opts) => __call(\"target.find\", { target: name, glob, path, ...(opts || {}) }),",
     "    agents: (cwd) => __call(\"target.agents\", { target: name, cwd }),",
@@ -139,7 +151,12 @@ export class CodeModeSandbox {
     this.deps = deps;
   }
 
-  private async dispatch(op: string, args: Record<string, unknown>, readOnly: boolean): Promise<unknown> {
+  private async dispatch(
+    op: string,
+    args: Record<string, unknown>,
+    readOnly: boolean,
+    attachedImages: AttachedImage[],
+  ): Promise<unknown> {
     if (readOnly && !READ_ONLY_OPS.has(op)) {
       throw new Error(`Operation "${op}" is not permitted in codemode_read (use codemode for mutations/execution)`);
     }
@@ -156,6 +173,27 @@ export class CodeModeSandbox {
           limit: typeof args.limit === "number" ? args.limit : undefined,
           cwd: typeof args.cwd === "string" ? args.cwd : undefined,
         });
+
+      case "target.image": {
+        if (attachedImages.length >= MAX_IMAGES_PER_SCRIPT) {
+          throw new Error(`Exceeded max attached images per script (${MAX_IMAGES_PER_SCRIPT})`);
+        }
+        const img = await this.deps.transports.get(targetName).readImage(String(args.path ?? ""), {
+          cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+        });
+        const totalBytes = attachedImages.reduce((sum, x) => sum + x.bytes, 0) + img.bytes;
+        if (totalBytes > MAX_TOTAL_IMAGE_BYTES) {
+          throw new Error(`Exceeded max total image bytes per script (${MAX_TOTAL_IMAGE_BYTES} bytes)`);
+        }
+        attachedImages.push(img);
+        return {
+          attached: true,
+          index: attachedImages.length - 1,
+          path: img.path,
+          mimeType: img.mimeType,
+          bytes: img.bytes,
+        };
+      }
 
       case "target.write":
         return this.deps.transports.get(targetName).writeFile(
@@ -315,6 +353,7 @@ export class CodeModeSandbox {
     );
     const deadline = start + timeoutMs;
     const logs: string[] = [];
+    const attachedImages: AttachedImage[] = [];
 
     const wasm = await getQuickJsModule();
     let disposed = false;
@@ -412,7 +451,7 @@ export class CodeModeSandbox {
 
         totalCalls++;
         activeCalls++;
-        this.dispatch(op, parsedArgs, readOnly).then(
+        this.dispatch(op, parsedArgs, readOnly, attachedImages).then(
           (val) => {
             activeCalls--;
             if (disposed || settled) {
@@ -487,6 +526,7 @@ export class CodeModeSandbox {
           ok: false,
           output: "",
           logs,
+          images: [],
           durationMs,
           error: result.value,
         };
@@ -507,6 +547,7 @@ export class CodeModeSandbox {
           ok: true,
           output: preview,
           logs,
+          images: attachedImages,
           durationMs,
           truncated: true,
           fullOutputPath,
@@ -517,6 +558,7 @@ export class CodeModeSandbox {
         ok: true,
         output: combined,
         logs,
+        images: attachedImages,
         durationMs,
       };
     } catch (err) {
@@ -524,6 +566,7 @@ export class CodeModeSandbox {
         ok: false,
         output: "",
         logs,
+        images: [],
         durationMs: Date.now() - start,
         error: err instanceof Error ? err.message : String(err),
       };

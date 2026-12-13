@@ -38,6 +38,15 @@ export interface ReadResult {
   truncated: boolean;
 }
 
+export type ImageMimeType = "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+
+export interface ImageResult {
+  path: string;
+  mimeType: ImageMimeType;
+  bytes: number;
+  dataBase64: string;
+}
+
 export interface TextEdit {
   oldText: string;
   newText: string;
@@ -75,6 +84,7 @@ export interface TargetTransport {
   probe(): Promise<TargetProbe>;
   exec(cmd: string, opts?: ExecOptions): Promise<ExecResult>;
   readFile(path: string, opts?: { offset?: number; limit?: number; cwd?: string }): Promise<ReadResult>;
+  readImage(path: string, opts?: { cwd?: string }): Promise<ImageResult>;
   writeFile(path: string, content: string, opts?: { cwd?: string }): Promise<{ path: string; bytes: number }>;
   editFile(path: string, edits: TextEdit[], opts?: { cwd?: string }): Promise<{ path: string; editsApplied: number }>;
   grep(pattern: string, path?: string, opts?: { cwd?: string; maxLines?: number }): Promise<string>;
@@ -103,8 +113,53 @@ export interface TargetTransport {
 
 const MAX_READ_SLICE_CHARS = 50_000;
 const MAX_FILE_READ_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_READ_BYTES = 5 * 1024 * 1024;
 const DEFAULT_READ_LINES = 500;
 const MAX_EXEC_OUTPUT_BYTES = 200_000;
+
+export function detectImageMime(buf: Uint8Array): ImageMimeType | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 6 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
 
 const RESERVED_ENV_KEYS = new Set([
   "TMPDIR",
@@ -424,6 +479,36 @@ export class LocalTransport implements TargetTransport {
     }
     const raw = readFileSync(full, "utf8");
     return sliceLines(raw, full, opts?.offset, opts?.limit);
+  }
+
+  async readImage(path: string, opts?: { cwd?: string }): Promise<ImageResult> {
+    const full = resolveTargetPath(this.config, path, opts?.cwd);
+    if (!existsSync(full)) {
+      throw new Error(`Image not found on local: ${full}`);
+    }
+    const st = statSync(full);
+    if (!st.isFile()) {
+      throw new Error(`Not a regular file on local: ${full}`);
+    }
+    if (st.size === 0) {
+      throw new Error(`Image file is empty: ${full}`);
+    }
+    if (st.size > MAX_IMAGE_READ_BYTES) {
+      throw new Error(
+        `Image too large (${st.size} bytes > ${MAX_IMAGE_READ_BYTES} byte inline limit): ${full}. Use vps.drive.push() instead.`,
+      );
+    }
+    const buf = readFileSync(full);
+    const mimeType = detectImageMime(buf);
+    if (!mimeType) {
+      throw new Error(`Unsupported image format (only png/jpeg/webp/gif supported): ${full}`);
+    }
+    return {
+      path: full,
+      mimeType,
+      bytes: buf.byteLength,
+      dataBase64: buf.toString("base64"),
+    };
   }
 
   async writeFile(
@@ -759,6 +844,35 @@ export class SshTransport implements TargetTransport {
       throw new Error(`Read failed on ${this.config.name}:${full}: ${res.stderr.trim()}`);
     }
     return sliceLines(res.stdout, full, opts?.offset, opts?.limit);
+  }
+
+  async readImage(path: string, opts?: { cwd?: string }): Promise<ImageResult> {
+    const full = resolveTargetPath(this.config, path, opts?.cwd);
+    const pExpr = shellPathExpr(full);
+    const cmd = `p=${pExpr}; [ -f "$p" ] || { echo "not a regular file: $p" >&2; exit 2; }; sz=$(wc -c < "$p"); [ "$sz" -gt 0 ] || { echo "empty file: $p" >&2; exit 3; }; [ "$sz" -le ${MAX_IMAGE_READ_BYTES} ] || { echo "image too large ($sz bytes > ${MAX_IMAGE_READ_BYTES} byte inline limit)" >&2; exit 4; }; base64 -w 0 -- "$p" 2>/dev/null || base64 -- "$p" | tr -d '\r\n'`;
+    const res = await this.runRemote(cmd, {
+      timeoutMs: 15_000,
+      maxOutputBytes: 7_500_000,
+      failOnTruncate: true,
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(`Read image failed on ${this.config.name}:${full}: ${res.stderr.trim()}`);
+    }
+    const cleanB64 = res.stdout.replace(/\s+/g, "");
+    const buf = Buffer.from(cleanB64, "base64");
+    if (buf.byteLength === 0 || buf.byteLength > MAX_IMAGE_READ_BYTES) {
+      throw new Error(`Invalid decoded image size (${buf.byteLength} bytes) on ${this.config.name}:${full}`);
+    }
+    const mimeType = detectImageMime(buf);
+    if (!mimeType) {
+      throw new Error(`Unsupported image format (only png/jpeg/webp/gif supported): ${this.config.name}:${full}`);
+    }
+    return {
+      path: full,
+      mimeType,
+      bytes: buf.byteLength,
+      dataBase64: buf.toString("base64"),
+    };
   }
 
   async writeFile(

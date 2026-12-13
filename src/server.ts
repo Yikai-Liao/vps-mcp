@@ -31,6 +31,7 @@ const READ_TOOL_DESCRIPTION = [
   "  - await t.skills(cwd?) -> list available SKILL.md catalog on that VPS",
   "  - await t.skill(name, relPath?, cwd?) -> read SKILL.md or referenced file inside that skill",
   "  - await t.read(path, { offset?, limit?, cwd? })",
+  "  - await t.image(path, { cwd? }) -> attach a PNG/JPEG/WebP/GIF image (<=5 MiB, max 4/call) directly to the MCP response for visual inspection",
   "  - await t.grep(pattern, path?, { cwd?, maxLines? })",
   "  - await t.find(glob, path?, { cwd?, maxResults? })",
   "- await vps.jobs.list({ target?, status?, limit? })",
@@ -44,6 +45,7 @@ const READ_TOOL_DESCRIPTION = [
 
 const FULL_TOOL_DESCRIPTION = [
   "Run an async JavaScript body in an isolated QuickJS sandbox to execute commands, edit files, orchestrate parallel background jobs across multiple VPS nodes, and transfer artifacts via Google Drive.",
+  "Rule: Before modifying a VPS or repo, inspect its AGENTS.md via t.agents(cwd) and relevant skills via t.skills(cwd) / t.skill(name).",
   "No code fences; return a value or use console.log(). Hard script timeout <= 20s: NEVER run long builds/tests inside exec(); spawn them as detached jobs and wait in bounded slices.",
   "",
   "Available API (vps) includes all codemode_read methods PLUS:",
@@ -103,7 +105,11 @@ export function createVpsMcpApp(config: AppConfig): VpsMcpApp {
   const buildMcpServer = (): McpServer => {
     const server = new McpServer(
       { name: "vps-mcp", version: "0.1.0" },
-      { capabilities: { tools: {} } },
+      {
+        capabilities: { tools: {} },
+        instructions:
+          "Before modifying files or running tasks on any VPS target, call codemode_read to inspect that target's AGENTS.md via vps.target(name).agents(cwd) and available skills via vps.target(name).skills(cwd). Use t.image(path) to inspect local/remote images (PNG/JPEG/WebP/GIF <= 5 MiB) directly.",
+      },
     );
 
     const codeInputSchema = {
@@ -129,9 +135,14 @@ export function createVpsMcpApp(config: AppConfig): VpsMcpApp {
           content: [{ type: "text" as const, text }],
         };
       }
-      return {
-        content: [{ type: "text" as const, text: res.output || "(empty result)" }],
-      };
+      const content: Array<
+        | { type: "text"; text: string }
+        | { type: "image"; data: string; mimeType: string }
+      > = [{ type: "text", text: res.output || "(empty result)" }];
+      for (const img of res.images) {
+        content.push({ type: "image", data: img.dataBase64, mimeType: img.mimeType });
+      }
+      return { content };
     };
 
     if (!config.singleToolMode) {
