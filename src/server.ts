@@ -57,9 +57,10 @@ const FULL_TOOL_DESCRIPTION = [
   "  - await t.worktree.ensure(repo, lane, baseRef?) / remove(repo, lane)",
   "- await vps.jobs.spawn(target, cmd, opts?)",
   "- await vps.jobs.cancel(id, { removeWorktree? })",
-  "- await vps.drive.push(target, localPath, remotePath) -> returns { remote, fileId, url, size }",
-  "- await vps.drive.pull(target, remotePath, localPath)",
+  "- await vps.drive.push(target, localPath, remotePath) -> single-file upload; returns { remote, fileId, url, size }",
+  "- await vps.drive.pull(target, remotePath, localPath) -> single-file download",
   "- await vps.drive.publishManifest(runId, payload) -> publish JSON summary to Drive",
+  "- Drive rule: NEVER sync directories or many small files one-by-one; ALWAYS archive & compress first (prefer tar --zstd -cf, fallback tar -czf) into one file, push/pull it, then extract.",
   "",
   "Pattern for 4-5+ parallel long tasks:",
   "1) Spawn all jobs in one Promise.all with distinct worktree lanes or targets and idempotency keys.",
@@ -108,7 +109,7 @@ export function createVpsMcpApp(config: AppConfig): VpsMcpApp {
       {
         capabilities: { tools: {} },
         instructions:
-          "Before modifying files or running tasks on any VPS target, call codemode_read to inspect that target's AGENTS.md via vps.target(name).agents(cwd) and available skills via vps.target(name).skills(cwd). Use t.image(path) to inspect local/remote images (PNG/JPEG/WebP/GIF <= 5 MiB) directly.",
+          "Before modifying files or running tasks on any VPS target, call codemode_read to inspect that target's AGENTS.md via vps.target(name).agents(cwd) and available skills via vps.target(name).skills(cwd). Use t.image(path) to inspect local/remote images (PNG/JPEG/WebP/GIF <= 5 MiB) directly. When transferring directories or many small files via Google Drive, always archive and compress them into a single file first (prefer tar --zstd -cf, fallback tar -czf) before vps.drive.push().",
       },
     );
 
