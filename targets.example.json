@@ -1,0 +1,20 @@
+{
+  "targets": [
+    {
+      "name": "local",
+      "kind": "local",
+      "defaultCwd": "/root/code",
+      "maxJobs": 6,
+      "heavyBuildCmd": "/usr/local/bin/heavy-build",
+      "hasRclone": true
+    },
+    {
+      "name": "gpu-1",
+      "kind": "ssh",
+      "sshHost": "gpu-1",
+      "defaultCwd": "/root/work",
+      "maxJobs": 4,
+      "hasRclone": false
+    }
+  ]
+}

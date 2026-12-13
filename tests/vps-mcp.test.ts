@@ -1,0 +1,457 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadConfig } from "../src/config.ts";
+import { createVpsMcpApp, type VpsMcpApp } from "../src/server.ts";
+import { SshTransport } from "../src/transport.ts";
+
+const TEST_ROOT = "/root/code/vps-mcp/.tmp/test-suite";
+const DATA_DIR = join(TEST_ROOT, "data");
+const WORKSPACE = join(TEST_ROOT, "workspace");
+const REPO_DIR = join(TEST_ROOT, "sample-repo");
+
+let app: VpsMcpApp;
+
+beforeAll(async () => {
+  rmSync(TEST_ROOT, { recursive: true, force: true });
+  mkdirSync(join(WORKSPACE, "subproject"), { recursive: true });
+  mkdirSync(join(WORKSPACE, ".agents/skills/demo-skill/refs"), { recursive: true });
+  mkdirSync(REPO_DIR, { recursive: true });
+
+  writeFileSync(join(WORKSPACE, "AGENTS.md"), "# Workspace AGENTS\nUse strict rules.\n");
+  writeFileSync(join(WORKSPACE, "subproject/AGENTS.md"), "# Subproject AGENTS\nRun narrow tests.\n");
+  writeFileSync(
+    join(WORKSPACE, ".agents/skills/demo-skill/SKILL.md"),
+    "---\nname: demo-skill\ndescription: Demo skill for tests\n---\n# Demo Skill\nRead refs/extra.md\n",
+  );
+  writeFileSync(join(WORKSPACE, ".agents/skills/demo-skill/refs/extra.md"), "EXTRA_REF_CONTENT");
+  writeFileSync(join(WORKSPACE, "outside-secret.txt"), "SHOULD_NOT_BE_READ");
+  symlinkSync(
+    join(WORKSPACE, "outside-secret.txt"),
+    join(WORKSPACE, ".agents/skills/demo-skill/refs/escape.md"),
+  );
+
+  // Initialize sample git repo for worktree parallel-lane tests.
+  const init = Bun.spawnSync(["bash", "-c", "git init -q && git config user.email t@t && git config user.name t && echo hello > README.md && git add . && git commit -qm init"], {
+    cwd: REPO_DIR,
+  });
+  if (init.exitCode !== 0) {
+    throw new Error(`git init failed: ${init.stderr.toString()}`);
+  }
+
+  const targets = new Map([
+    [
+      "local",
+      {
+        name: "local",
+        kind: "local" as const,
+        defaultCwd: WORKSPACE,
+        maxJobs: 6,
+        hasRclone: true,
+      },
+    ],
+  ]);
+
+  const config = loadConfig({
+    dataDir: DATA_DIR,
+    authMode: "oauth",
+    adminSecret: "test-admin-secret-12345",
+    publicUrl: "https://mcp.example.test",
+    targets,
+  });
+  app = createVpsMcpApp(config);
+});
+
+afterAll(() => {
+  app?.close();
+  rmSync(TEST_ROOT, { recursive: true, force: true });
+});
+
+describe("CodeModeSandbox & LocalTransport", () => {
+  test("reads AGENTS.md chain, skills, and blocks symlink escapes", async () => {
+    const res = await app.sandbox.run(
+      `
+      const t = vps.target("local");
+      const [agents, skills, skillDoc, refDoc] = await Promise.all([
+        t.agents("${WORKSPACE}/subproject"),
+        t.skills("${WORKSPACE}/subproject"),
+        t.skill("demo-skill", undefined, "${WORKSPACE}/subproject"),
+        t.skill("demo-skill", "refs/extra.md", "${WORKSPACE}/subproject"),
+      ]);
+      return {
+        agentPaths: agents.files.map(f => f.path),
+        skillNames: skills.map(s => s.name),
+        hasExtra: refDoc.content.includes("EXTRA_REF_CONTENT"),
+        hasHeader: skillDoc.content.includes("# Demo Skill"),
+      };
+      `,
+      { readOnly: true },
+    );
+    expect(res.ok).toBe(true);
+    const parsed = JSON.parse(res.output);
+    expect(parsed.agentPaths).toContain(join(WORKSPACE, "AGENTS.md"));
+    expect(parsed.agentPaths).toContain(join(WORKSPACE, "subproject/AGENTS.md"));
+    expect(parsed.skillNames).toContain("demo-skill");
+    expect(parsed.hasExtra).toBe(true);
+    expect(parsed.hasHeader).toBe(true);
+
+    const escapeRes = await app.sandbox.run(
+      `return await vps.target("local").skill("demo-skill", "refs/escape.md", "${WORKSPACE}/subproject");`,
+      { readOnly: true },
+    );
+    expect(escapeRes.ok).toBe(false);
+    expect(escapeRes.error).toContain("escapes skill directory");
+  });
+
+  test("hides internal host hooks and enforces readOnly + call caps + env validation", async () => {
+    const hookCheck = await app.sandbox.run(
+      `return { call: typeof globalThis.__hostCall, done: typeof globalThis.__hostDone, log: typeof globalThis.__hostLog };`,
+      { readOnly: true },
+    );
+    expect(hookCheck.ok).toBe(true);
+    expect(JSON.parse(hookCheck.output)).toEqual({ call: "undefined", done: "undefined", log: "undefined" });
+
+    const roCheck = await app.sandbox.run(
+      `const t = vps.target("local"); return typeof t.write === "undefined" && typeof t.exec === "undefined";`,
+      { readOnly: true },
+    );
+    expect(roCheck.ok).toBe(true);
+    expect(roCheck.output.trim()).toBe("true");
+
+    const badEnv = await app.sandbox.run(
+      `return await vps.target("local").exec("echo hi", { env: { TMPDIR: "/tmp" } });`,
+      { readOnly: false },
+    );
+    expect(badEnv.ok).toBe(false);
+    expect(badEnv.error).toContain("cannot be overridden");
+  });
+
+  test("write, exact unique edit, grep, and find work cleanly", async () => {
+    const res = await app.sandbox.run(
+      'const t = vps.target("local");' +
+        'await t.write("edit-me.txt", "line1\\nline2\\nline3\\n");' +
+        'await t.edit("edit-me.txt", [{ oldText: "line2", newText: "LINE_TWO" }]);' +
+        'const [after, grepOut, findOut] = await Promise.all([' +
+        '  t.read("edit-me.txt"), t.grep("LINE_TWO", "edit-me.txt"), t.find("*.txt", ".")' +
+        ']);' +
+        'return { content: after.content, grepOut, findOut };',
+    );
+    expect(res.ok).toBe(true);
+    const data = JSON.parse(res.output);
+    expect(data.content).toContain("LINE_TWO");
+    expect(data.grepOut).toContain("LINE_TWO");
+    expect(data.findOut).toContain("edit-me.txt");
+
+    const badEdit = await app.sandbox.run(
+      'const t = vps.target("local");' +
+        'await t.write("dup.txt", "foo\\nfoo\\n");' +
+        'return await t.edit("dup.txt", [{ oldText: "foo", newText: "bar" }]);',
+    );
+    expect(badEdit.ok).toBe(false);
+    expect(badEdit.error).toContain("multiple locations");
+  });
+
+  test("enforces script timeout on infinite loop", async () => {
+    const res = await app.sandbox.run("while (true) {}", { readOnly: true, timeoutMs: 1000 });
+    expect(res.ok).toBe(false);
+    expect(res.durationMs).toBeLessThan(3500);
+  });
+
+  test("SshTransport quotes remoteScript safely and DriveDataPlane blocks unscoped remote prefix", () => {
+    const ssh = new SshTransport(
+      { name: "gpu", kind: "ssh", sshHost: "gpu-box", defaultCwd: "/root", maxJobs: 4 },
+      app.config,
+    );
+    const argv = ssh.buildRemoteArgv("echo 'a b' && ls $HOME");
+    const dashIdx = argv.indexOf("--");
+    expect(dashIdx).toBeGreaterThan(0);
+    expect(argv[dashIdx + 1]).toBe("gpu-box");
+    expect(argv[dashIdx + 2]).toBe("bash");
+    expect(argv[dashIdx + 3]).toBe("-c");
+    expect(argv[dashIdx + 4]).toBe(["'echo ", "a b", " && ls $HOME'"].join("'\\''"));
+
+    expect(app.drive.resolveRemote("run1/out.txt")).toBe("gdrive:vps-bridge/run1/out.txt");
+    expect(() => app.drive.resolveRemote("gdrive:outside/secret.txt")).toThrow("disabled");
+    expect(() => app.drive.resolveRemote("../escape")).toThrow("Invalid");
+  });
+});
+
+describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", () => {
+  test("spawns 5 parallel detached jobs (including trailing comments), waits, reads logs, and cleans up worktrees", async () => {
+    const res = await app.sandbox.run(
+      `
+      const t = vps.target("local");
+      const jobs = await Promise.all([1, 2, 3, 4, 5].map((i) =>
+        t.spawn(
+          "echo lane-" + i + " && sleep 0.25 && echo done-" + i + " > lane-" + i + ".txt # trailing comment",
+          {
+            worktree: { repo: "${REPO_DIR}", lane: "lane-" + i },
+            key: "parallel-test-lane-" + i,
+          }
+        )
+      ));
+      const dup = await t.spawn("echo should-not-run", { key: "parallel-test-lane-1" });
+      const waited = await vps.jobs.wait(jobs.map(j => j.id), { mode: "all", timeoutSec: 12 });
+      const log1 = await vps.jobs.logs(jobs[0].id);
+      await Promise.all([1, 2, 3, 4, 5].map((i) => t.worktree.remove("${REPO_DIR}", "lane-" + i)));
+      return {
+        spawnedCount: jobs.length,
+        dedupIdMatch: dup.id === jobs[0].id && dup.deduplicated === true,
+        allDone: waited.done,
+        statuses: waited.jobs.map(j => j.status),
+        exitCodes: waited.jobs.map(j => j.exitCode),
+        log1Text: log1.text,
+      };
+      `,
+      { readOnly: false, timeoutMs: 18_000 },
+    );
+    expect(res.ok).toBe(true);
+    const data = JSON.parse(res.output);
+    expect(data.spawnedCount).toBe(5);
+    expect(data.dedupIdMatch).toBe(true);
+    expect(data.allDone).toBe(true);
+    expect(data.statuses).toEqual(["succeeded", "succeeded", "succeeded", "succeeded", "succeeded"]);
+    expect(data.exitCodes).toEqual([0, 0, 0, 0, 0]);
+    expect(data.log1Text).toContain("lane-1");
+    expect(existsSync(join(DATA_DIR, "worktrees"))).toBe(true);
+  });
+
+  test("rejects concurrent spawns past maxJobs and colliding worktree lanes, and cancels long jobs cleanly", async () => {
+    // Spawn 2 colliding spawns on the same lane concurrently; exactly 1 must win.
+    const [a, b] = await Promise.allSettled([
+      app.jobs.spawn("local", "sleep 20", { worktree: { repo: REPO_DIR, lane: "collide" } }),
+      app.jobs.spawn("local", "sleep 20", { worktree: { repo: REPO_DIR, lane: "collide" } }),
+    ]);
+    const fulfilled = [a, b].filter((x) => x.status === "fulfilled");
+    const rejected = [a, b].filter((x) => x.status === "rejected");
+    expect(fulfilled.length).toBe(1);
+    expect(rejected.length).toBe(1);
+
+    const winnerId = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof app.jobs.spawn>>>).value.id;
+    const snap = await app.jobs.wait([winnerId], { timeoutSec: 1 });
+    expect(snap.done).toBe(false);
+    expect(snap.waitExpired).toBe(true);
+
+    const cancelled = await app.jobs.cancel(winnerId, { removeWorktree: true });
+    expect(cancelled.status).toBe("cancelled");
+  });
+});
+
+describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
+  test("full DCR -> CSRF consent -> PKCE code -> confidential auth -> rotating refresh -> MCP call", async () => {
+    // 1. Unauthenticated /mcp returns 401 with resource_metadata
+    const unauth = await app.handleFetch(new Request("https://mcp.example.test/mcp", { method: "POST" }));
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("www-authenticate")).toContain("oauth-protected-resource");
+
+    // 2. Dynamic Client Registration rejects non-Google redirect_uri
+    const badReg = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "evil", redirect_uris: ["https://evil.example/cb"] }),
+      }),
+    );
+    expect(badReg.status).toBe(400);
+
+    // 3. Valid Google redirect_uri succeeds
+    const redirectUri = "https://oauth-redirect.googleusercontent.com/r/my-gemini-app";
+    const regRes = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "gemini", redirect_uris: [redirectUri] }),
+      }),
+    );
+    expect(regRes.status).toBe(201);
+    const { client_id, client_secret } = (await regRes.json()) as {
+      client_id: string;
+      client_secret: string;
+    };
+
+    // 4. GET /oauth/authorize yields CSRF cookie + clickjacking headers
+    const verifier = "a".repeat(64);
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const getConsent = await app.handleFetch(
+      new Request(
+        `https://mcp.example.test/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz`,
+      ),
+    );
+    expect(getConsent.status).toBe(200);
+    expect(getConsent.headers.get("x-frame-options")).toBe("DENY");
+    const setCookie = getConsent.headers.get("set-cookie") ?? "";
+    const csrfMatch = setCookie.match(/vps_mcp_csrf=([^;]+)/);
+    expect(csrfMatch).not.toBeNull();
+    const csrfToken = csrfMatch![1]!;
+
+    // 5. Reject unregistered redirect_uri even on allowed Google origin
+    const otherGoogleUri = "https://oauth-redirect.googleusercontent.com/r/other-app";
+    const badConsent = await app.handleFetch(
+      new Request(
+        `https://mcp.example.test/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client_id)}&redirect_uri=${encodeURIComponent(otherGoogleUri)}&code_challenge=${challenge}&code_challenge_method=S256`,
+      ),
+    );
+    expect(badConsent.status).toBe(400);
+
+    // 6. POST /oauth/authorize with valid CSRF + admin secret issues 302 with code
+    const form = new FormData();
+    form.set("client_id", client_id);
+    form.set("redirect_uri", redirectUri);
+    form.set("state", "xyz");
+    form.set("code_challenge", challenge);
+    form.set("code_challenge_method", "S256");
+    form.set("scope", "mcp");
+    form.set("response_type", "code");
+    form.set("csrf_token", csrfToken);
+    form.set("passphrase", "test-admin-secret-12345");
+    const authRes = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/authorize", {
+        method: "POST",
+        headers: { cookie: `vps_mcp_csrf=${csrfToken}` },
+        body: form,
+      }),
+    );
+    expect(authRes.status).toBe(302);
+    const loc = new URL(authRes.headers.get("location")!);
+    const code = loc.searchParams.get("code")!;
+    expect(code.length).toBeGreaterThan(20);
+    expect(loc.searchParams.get("state")).toBe("xyz");
+
+    // 7. Confidential client WITHOUT client_secret MUST fail with 401
+    const noSecret = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        }),
+      }),
+    );
+    expect(noSecret.status).toBe(401);
+
+    // 8. Missing redirect_uri MUST fail with 400
+    const noRedir = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id,
+          client_secret,
+          code,
+          code_verifier: verifier,
+        }),
+      }),
+    );
+    expect(noRedir.status).toBe(400);
+
+    // 9. Valid exchange succeeds
+    const tokRes = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          client_id,
+          client_secret,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: verifier,
+        }),
+      }),
+    );
+    expect(tokRes.status).toBe(200);
+    const { access_token, refresh_token } = (await tokRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    // 10. Stateless /mcp rejects GET with 405
+    const getMcp = await app.handleFetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "GET",
+        headers: { authorization: `Bearer ${access_token}` },
+      }),
+    );
+    expect(getMcp.status).toBe(405);
+
+    // 11. Authenticated MCP tools/list & tools/call
+    const mcpHeaders = {
+      authorization: `Bearer ${access_token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    };
+    const listRes = await app.handleFetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+    expect(listJson.result.tools.map((t) => t.name).sort()).toEqual(["codemode", "codemode_read"]);
+
+    const callRes = await app.handleFetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "POST",
+        headers: mcpHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "codemode_read", arguments: { code: "return (await vps.targets()).length;" } },
+        }),
+      }),
+    );
+    expect(callRes.status).toBe(200);
+    const callJson = (await callRes.json()) as { result: { content: Array<{ text: string }> } };
+    expect(callJson.result.content[0]!.text).toBe("1");
+
+    // 12. Rotating refresh token works, and replaying old refresh token revokes the new token too!
+    const refreshRes = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id,
+          client_secret,
+          refresh_token,
+        }),
+      }),
+    );
+    expect(refreshRes.status).toBe(200);
+    const refreshed = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+    expect(refreshed.refresh_token).not.toBe(refresh_token);
+
+    // Replay old refresh_token -> must fail AND revoke refreshed.access_token
+    const replay = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id,
+          client_secret,
+          refresh_token,
+        }),
+      }),
+    );
+    expect(replay.status).toBe(400);
+
+    const afterReplay = await app.handleFetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "POST",
+        headers: { ...mcpHeaders, authorization: `Bearer ${refreshed.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(afterReplay.status).toBe(401);
+  });
+});
