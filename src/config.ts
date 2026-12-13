@@ -50,6 +50,9 @@ export interface AppConfig {
   singleToolMode: boolean;
   maxScriptTimeoutMs: number;
   maxOutputChars: number;
+  paseoEndpoint: string;
+  paseoHome: string;
+  paseoPassword?: string;
   targets: Map<string, TargetConfig>;
 }
 
@@ -133,6 +136,7 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
   mkdirSync(join(dataDir, "jobs"), { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "outputs"), { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "staging"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(dataDir, "pi", "workflows"), { recursive: true, mode: 0o700 });
 
   // Ensure SQLite temp tables and all spawned tools avoid /tmp.
   process.env.TMPDIR = tmpDir;
@@ -210,6 +214,13 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
     maxOutputChars:
       overrides?.maxOutputChars ??
       parseIntClamped(process.env.VPS_MCP_MAX_OUTPUT_CHARS, 24_000, 2_000, 120_000),
+    paseoEndpoint: (overrides?.paseoEndpoint ?? process.env.VPS_MCP_PASEO_ENDPOINT ?? "127.0.0.1:6767").trim(),
+    paseoHome: resolve(overrides?.paseoHome ?? process.env.VPS_MCP_PASEO_HOME ?? join(homedir(), ".paseo")),
+    paseoPassword:
+      overrides?.paseoPassword ??
+      process.env.VPS_MCP_PASEO_PASSWORD ??
+      process.env.PASEO_PASSWORD ??
+      undefined,
     targets,
   };
 }

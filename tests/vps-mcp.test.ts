@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../src/config.ts";
+import { type PaseoDriver } from "../src/pi.ts";
 import { createVpsMcpApp, type VpsMcpApp } from "../src/server.ts";
 import { SshTransport } from "../src/transport.ts";
 
@@ -597,6 +598,364 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       expect(capRes.images.length).toBe(0);
     } finally {
       imgApp.close();
+    }
+  });
+});
+
+describe("PiSupervisor (vps.pi via Paseo)", () => {
+  function buildFakePaseoDriver() {
+    let connected = false;
+    const workspaces: Array<Record<string, unknown>> = [
+      {
+        id: "wks_existing_local",
+        name: "workspace",
+        workspaceKind: "directory",
+        workspaceDirectory: WORKSPACE,
+        status: "done",
+        archivedAt: null,
+        background: false,
+      },
+    ];
+    const agents = new Map<string, Record<string, unknown>>();
+    const timelines = new Map<string, Array<{ seqStart: number; timestamp: string; item: Record<string, unknown> }>>();
+    const sentMessages: Array<{ agentId: string; text: string; behavior?: string; imageCount: number }> = [];
+    const queue = new Map<string, Array<Record<string, unknown>>>();
+    let wsSeq = 1;
+    let agentSeq = 1;
+
+    const driver: PaseoDriver = {
+      get isConnected() {
+        return connected;
+      },
+      async connect() {
+        connected = true;
+      },
+      async close() {
+        connected = false;
+      },
+      async listProviderModels() {
+        return {
+          models: [
+            {
+              id: "google-ai-ultra/gemini-4-neon",
+              label: "Gemini 4 Neon",
+              isDefault: true,
+              contextWindowMaxTokens: 300_000,
+              defaultThinkingOptionId: "high",
+              thinkingOptions: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+            },
+            {
+              id: "google-ai-ultra/gemini-3.5-flash-lite",
+              label: "Gemini 3.5 Flash-Lite",
+              isDefault: false,
+              defaultThinkingOptionId: "medium",
+              thinkingOptions: [{ id: "minimal" }, { id: "low" }, { id: "medium" }, { id: "high" }],
+            },
+          ],
+        };
+      },
+      async fetchWorkspaces() {
+        return { entries: workspaces as never[], pageInfo: { nextCursor: null } };
+      },
+      async createWorkspace(input) {
+        const src = (input.source ?? {}) as Record<string, unknown>;
+        const id = `wks_new_${wsSeq++}`;
+        const dir = src.kind === "worktree" ? join(WORKSPACE, "subproject") : String(src.path ?? WORKSPACE);
+        const ws = {
+          id,
+          name: String(input.title ?? id),
+          workspaceKind: String(src.kind ?? "directory"),
+          workspaceDirectory: dir,
+          archivedAt: null,
+          background: Boolean(input.background),
+        };
+        workspaces.push(ws);
+        return { workspace: ws };
+      },
+      async fetchAgentHistory() {
+        return {
+          entries: Array.from(agents.values()).map((agent) => ({ agent })),
+          pageInfo: { nextCursor: null },
+        };
+      },
+      async fetchAgent({ agentId }) {
+        const hit = agents.get(agentId);
+        return hit ? { agent: hit } : null;
+      },
+      async createAgent(opts) {
+        const seq = agentSeq++;
+        const id = `${String(seq).padEnd(8, "0")}-2222-3333-4444-${String(seq).padStart(12, "0")}`;
+        const rec: Record<string, unknown> = {
+          id,
+          provider: "pi",
+          cwd: opts.cwd,
+          workspaceId: opts.workspaceId,
+          title: opts.title ?? "Pi Task",
+          model: opts.model ?? "google-ai-ultra/gemini-4-neon",
+          thinkingOptionId: opts.thinkingOptionId ?? "high",
+          effectiveThinkingOptionId: opts.thinkingOptionId ?? "high",
+          status: "running",
+          labels: opts.labels ?? {},
+          pendingPermissions: [
+            { id: "perm_ask_1", kind: "question", name: "ask_user", description: "Pick approach A or B?" },
+          ],
+          createdAt: "2026-12-13T18:00:00.000Z",
+          updatedAt: "2026-12-13T18:00:00.000Z",
+          archivedAt: null,
+        };
+        agents.set(id, rec);
+        timelines.set(id, [
+          { seqStart: 1, timestamp: "2026-12-13T18:00:01Z", item: { type: "user_message", text: opts.initialPrompt } },
+          { seqStart: 2, timestamp: "2026-12-13T18:00:02Z", item: { type: "reasoning", text: "Analyzing module boundaries" } },
+          {
+            seqStart: 3,
+            timestamp: "2026-12-13T18:00:03Z",
+            item: {
+              type: "tool_call",
+              callId: "tc_1",
+              name: "bash",
+              status: "running",
+              detail: { type: "shell", command: "bun test" },
+            },
+          },
+          { seqStart: 4, timestamp: "2026-12-13T18:00:04Z", item: { type: "assistant_message", text: "Initial pass ready." } },
+        ]);
+        queue.set(id, []);
+        return rec;
+      },
+      async updateAgent(agentId, updates) {
+        const a = agents.get(agentId)!;
+        if (updates.name !== undefined) a.title = updates.name;
+        if (updates.labels !== undefined) a.labels = updates.labels;
+      },
+      async setAgentModel(agentId, modelId) {
+        agents.get(agentId)!.model = modelId;
+      },
+      async setAgentThinkingOption(agentId, thinkingId) {
+        const a = agents.get(agentId)!;
+        a.thinkingOptionId = thinkingId;
+        a.effectiveThinkingOptionId = thinkingId;
+      },
+      async setAgentMode(agentId, modeId) {
+        agents.get(agentId)!.currentModeId = modeId;
+      },
+      async sendAgentMessage(agentId, text, opts) {
+        sentMessages.push({
+          agentId,
+          text,
+          behavior: opts?.activeTurnBehavior,
+          imageCount: opts?.images?.length ?? 0,
+        });
+        if (opts?.activeTurnBehavior === "queue") {
+          const q = queue.get(agentId) ?? [];
+          q.push({ id: `q_${q.length + 1}`, text });
+          queue.set(agentId, q);
+          return { deliveryStatus: "queued", activeTurnBehavior: "queue" };
+        }
+        return { deliveryStatus: "sent", activeTurnBehavior: opts?.activeTurnBehavior };
+      },
+      async cancelAgent(agentId) {
+        agents.get(agentId)!.status = "idle";
+      },
+      async archiveAgent(agentId) {
+        const ts = "2026-12-13T19:00:00.000Z";
+        agents.get(agentId)!.archivedAt = ts;
+        return { archivedAt: ts };
+      },
+      async deleteAgent(agentId) {
+        agents.delete(agentId);
+      },
+      async fetchAgentTimeline(agentId, opts) {
+        const all = timelines.get(agentId) ?? [];
+        const cur = opts?.cursor as { epoch: string; seq: number } | undefined;
+        const entries =
+          opts?.direction === "after" && cur ? all.filter((e) => e.seqStart > cur.seq) : all;
+        const last = entries[entries.length - 1];
+        return {
+          epoch: "ep_1",
+          entries,
+          startCursor: entries[0] ? { epoch: "ep_1", seq: entries[0].seqStart } : null,
+          endCursor: last ? { epoch: "ep_1", seq: last.seqStart } : null,
+          agent: agents.get(agentId) ?? null,
+        };
+      },
+      async listAgentQueue(agentId) {
+        return { held: false, items: queue.get(agentId) ?? [] };
+      },
+      async withdrawAgentQueueItem(agentId, messageId) {
+        const q = (queue.get(agentId) ?? []).filter((x) => x.id !== messageId);
+        queue.set(agentId, q);
+        return { withdrawn: true };
+      },
+      async promoteAgentQueueItem(_agentId, messageId, behavior) {
+        return { promoted: true, dispatchedIds: [messageId], behavior };
+      },
+      async listProviderSubagents() {
+        return {
+          subagents: [{ id: "sub_scout_1", title: "general", status: "completed" }],
+          error: null,
+        };
+      },
+      async fetchProviderSubagentTimeline() {
+        return {
+          epoch: "sub_ep_1",
+          entries: [{ seqStart: 1, timestamp: "2026-12-13T18:00:02Z", item: { type: "assistant_message", text: "Scout report" } }],
+          endCursor: { epoch: "sub_ep_1", seq: 1 },
+        };
+      },
+      async respondToPermissionAndWait(agentId, requestId, response) {
+        const a = agents.get(agentId)!;
+        a.pendingPermissions = ((a.pendingPermissions as Array<{ id: string }>) ?? []).filter(
+          (p) => p.id !== requestId,
+        );
+        if (response.behavior === "allow") a.status = "idle";
+        return { requestId, resolved: true };
+      },
+      async waitForFinish(agentId) {
+        const a = agents.get(agentId)!;
+        return {
+          status: a.status === "running" ? "permission" : "idle",
+          final: a,
+          error: null,
+          lastMessage: "Initial pass ready.",
+        };
+      },
+      observePluginRpc(_pluginId, method) {
+        return {
+          ready: Promise.resolve(
+            method === "workflows.watch_agent"
+              ? { runs: [{ runId: "wf_run_1", workflowName: "audit", status: "running", counts: { total: 2, completed: 1, running: 1, failed: 0, queued: 0 } }] }
+              : null,
+          ),
+          async release() {},
+        };
+      },
+      async invokePluginRpc(_pluginId, method, input) {
+        return { method, input, found: true, entries: [{ id: "e1", role: "assistant", text: "Step ok" }] };
+      },
+    };
+
+    return { driver, workspaces, sentMessages };
+  }
+
+  test("orchestrates Pi lifecycle, thinking levels, workspace reuse, cursor folding, steering, permissions, and workflows", async () => {
+    const fake = buildFakePaseoDriver();
+    const piDataDir = join(TEST_ROOT, "pi-data");
+    const piApp = createVpsMcpApp(
+      loadConfig({
+        dataDir: piDataDir,
+        authMode: "none",
+        targets: app.config.targets,
+      }),
+      { paseoDriver: fake.driver },
+    );
+
+    try {
+      // 1. codemode_read blocks mutating vps.pi methods while permitting read-only discovery
+      const roBlock = await piApp.sandbox.run(`return await vps.pi.spawn("mutate");`, { readOnly: true });
+      expect(roBlock.ok).toBe(false);
+
+      const modelsRes = await piApp.sandbox.run(`return await vps.pi.models();`, { readOnly: true });
+      expect(modelsRes.ok).toBe(true);
+      const catalog = JSON.parse(modelsRes.output);
+      expect(catalog.defaultModel).toBe("google-ai-ultra/gemini-4-neon");
+      expect(catalog.models[0].thinkingLevels).toContain("xhigh");
+
+      // 2. Non-existent cwd fails fast before hitting Paseo's libuv chdir ENOENT
+      const badCwd = await piApp.sandbox.run(
+        `return await vps.pi.spawn({ prompt: "hi", cwd: "/root/code/definitely-missing-dir-xyz" });`,
+        { readOnly: false },
+      );
+      expect(badCwd.ok).toBe(false);
+      expect(badCwd.error).toContain("Working directory does not exist");
+
+      // 3. Spawn resolves bare model + :thinking suffix, reuses existing local workspace, deduplicates key, and drives steer/queue/configure/permit/workflow
+      const flowRes = await piApp.sandbox.run(
+        `
+        const spawned = await vps.pi.spawn({
+          prompt: "Audit concurrency invariants",
+          cwd: ${JSON.stringify(WORKSPACE)},
+          model: "gemini-4-neon:xhigh",
+          key: "audit-run-1",
+        });
+        const [dupA, dupB] = await Promise.all([
+          vps.pi.spawn({ prompt: "DupA", cwd: ${JSON.stringify(WORKSPACE)}, key: "audit-run-1" }),
+          vps.pi.spawn({ prompt: "DupB", cwd: ${JSON.stringify(WORKSPACE)}, key: "audit-run-1" }),
+        ]);
+        const dup = { deduplicated: dupA.deduplicated && dupB.deduplicated, agent: dupA.agent };
+        const id = spawned.agent.shortId;
+
+        const snap1 = await vps.pi.status(id);
+        const snapEmptyDelta = await vps.pi.status(id, { cursor: snap1.activity.nextCursor });
+
+        await vps.pi.steer(id, "Focus on lock ordering first");
+        const queued = await vps.pi.followUp(id, ["Run narrow unit tests", "Summarize diff"]);
+        const cfg = await vps.pi.configure(id, {
+          thinking: "medium",
+          title: "Lock Audit",
+          withdrawQueueId: "q_2",
+        });
+        const perm = await vps.pi.permit(id, { behavior: "allow" });
+        const waited = await vps.pi.wait([id], { mode: "all", timeoutSec: 5 });
+
+        const subTl = await vps.pi.subagent(id, "sub_scout_1");
+        const stepTl = await vps.pi.workflowStep("wf_run_1", "scout");
+
+        const wf = await vps.pi.workflow({
+          cwd: ${JSON.stringify(WORKSPACE)},
+          worktree: "wf-lane",
+          model: "gemini-3.5-flash-lite:low",
+          script: 'const s = await runs.run("scout", { agent: "general", task: "Scan" }); return s.output;',
+        });
+
+        const stopped = await vps.pi.stop(id, { archive: true });
+        return { spawned, dup, snap1, snapEmptyDelta, queued, cfg, perm, waited, subTl, stepTl, wf, stopped };
+        `,
+        { readOnly: false },
+      );
+      if (!flowRes.ok) throw new Error("flowRes failed: " + flowRes.error);
+      expect(flowRes.ok).toBe(true);
+      const out = JSON.parse(flowRes.output);
+
+      // Reused existing local workspace ("wks_existing_local"), while workflow worktree created 1 new worktree workspace
+      expect(out.spawned.agent.workspaceId).toBe("wks_existing_local");
+      expect(out.spawned.agent.model).toBe("google-ai-ultra/gemini-4-neon");
+      expect(out.spawned.agent.thinking).toBe("xhigh");
+      expect(out.dup.deduplicated).toBe(true);
+      expect(out.dup.agent.id).toBe(out.spawned.agent.id);
+      expect(fake.workspaces.length).toBe(2);
+
+      // Folded status + preserved delta cursor across empty update + live workflow plugin view
+      expect(out.snap1.activity.runningTools[0].target).toBe("bun test");
+      expect(out.snap1.activity.latestThinking).toContain("Analyzing module boundaries");
+      expect(out.snap1.workflows[0].runId).toBe("wf_run_1");
+      expect(out.snap1.subagents[0].id).toBe("sub_scout_1");
+      expect(out.snapEmptyDelta.activity.items.length).toBe(0);
+      expect(out.snapEmptyDelta.activity.nextCursor).toEqual(out.snap1.activity.nextCursor);
+
+      // Explicit steer vs queue behavior bindings (never defaulting to human interrupt)
+      expect(fake.sentMessages[0]).toMatchObject({ text: "Focus on lock ordering first", behavior: "steer" });
+      expect(fake.sentMessages[1]).toMatchObject({ text: "Run narrow unit tests", behavior: "queue" });
+      expect(fake.sentMessages[2]).toMatchObject({ text: "Summarize diff", behavior: "queue" });
+      expect(out.queued.queuedCount).toBe(2);
+
+      // Dynamic thinking & title updates + permission resolution + wait completion
+      expect(out.cfg.agent.thinking).toBe("medium");
+      expect(out.cfg.agent.title).toBe("Lock Audit");
+      expect(out.perm.resolvedRequestIds).toEqual(["perm_ask_1"]);
+      expect(out.waited.done).toBe(true);
+      expect(out.subTl.items[0].text).toBe("Scout report");
+      expect(out.stepTl.found).toBe(true);
+
+      // Workflow script materialized inside dataDir/pi/workflows (never /tmp)
+      expect(out.wf.scriptPath.startsWith(join(piDataDir, "pi", "workflows"))).toBe(true);
+      expect(existsSync(out.wf.scriptPath)).toBe(true);
+      expect(out.wf.createdWorktree).toBe(true);
+      expect(out.wf.agent.model).toBe("google-ai-ultra/gemini-3.5-flash-lite");
+      expect(out.wf.agent.thinking).toBe("low");
+      expect(out.stopped.status).toBe("archived");
+    } finally {
+      piApp.close();
     }
   });
 });

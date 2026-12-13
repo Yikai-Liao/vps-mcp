@@ -6,6 +6,7 @@ import { ContextResolver } from "./context.ts";
 import { DriveDataPlane } from "./gdrive.ts";
 import { JobSupervisor } from "./jobs.ts";
 import { OAuthProvider } from "./oauth.ts";
+import { type PaseoDriver, PiSupervisor } from "./pi.ts";
 import { CodeModeSandbox } from "./sandbox.ts";
 import { TransportRegistry } from "./transport.ts";
 
@@ -39,6 +40,11 @@ const READ_TOOL_DESCRIPTION = [
   "- await vps.jobs.logs(id, { offset?, limit? })",
   "- await vps.drive.ls(remotePath?) -> list Google Drive files under bridge root (returns fileId & url)",
   "- await vps.drive.readText(remotePath, { maxBytes? })",
+  "- await vps.pi.models({ cwd?, refresh? }) -> list available Pi models & valid thinking levels via Paseo",
+  "- await vps.pi.list({ status?, cwd?, workspaceId?, includeArchived?, limit? }) -> list Paseo Pi sessions",
+  "- await vps.pi.status(id, { tail?, cursor?, includeSubagents?, includeWorkflows? }) -> folded progress, active tools, thinking, queue & workflows",
+  '- await vps.pi.wait(ids, { mode?: "any"|"all", timeoutSec?: <=20, tail? }) -> bounded wait waking early on idle/permission/error',
+  "- await vps.pi.subagent(id, subagentId, { tail?, cursor? }) / vps.pi.workflowStep(runId, stepKey, { maxEntries? })",
   "",
   "Rules: Before modifying a VPS or repo, read its AGENTS.md via t.agents(cwd) and relevant skill via t.skill(name).",
 ].join("\n");
@@ -61,6 +67,12 @@ const FULL_TOOL_DESCRIPTION = [
   "- await vps.drive.pull(target, remotePath, localPath) -> single-file download",
   "- await vps.drive.publishManifest(runId, payload) -> publish JSON summary to Drive",
   "- Drive rule: NEVER sync directories or many small files one-by-one; ALWAYS archive & compress first (prefer tar --zstd -cf, fallback tar -czf) into one file, push/pull it, then extract.",
+  "- await vps.pi.spawn({ prompt, cwd?, model?, thinking?, worktree?, workspaceId?, title?, outputSchema?, images?, env?, labels?, key?, wait?, timeoutSec? }) -> stateful Paseo Pi subagent (co-visible in Paseo UI)",
+  '- await vps.pi.steer(id, prompt, { images?, wait? }) / followUp(id, prompts, opts?) / interrupt(id, prompt?, opts?) / send(id, prompt, { behavior: "steer"|"queue"|"interrupt" })',
+  "- await vps.pi.configure(id, { model?, thinking?, mode?, title?, labels?, withdrawQueueId?, promoteQueueId? })",
+  '- await vps.pi.permit(id, { behavior: "allow"|"deny", requestId?, all?, updatedInput?, message?, interrupt? })',
+  "- await vps.pi.workflow({ script? | workflow? | tasks?, args?, cwd?, agentId?, model?, thinking?, worktree?, title?, wait? }) -> run pi-subagents JS workflows (runs.run / runs.all / runs.lanes / runs.steer)",
+  "- await vps.pi.stop(id, { archive?, delete? })",
   "",
   "Pattern for 4-5+ parallel long tasks:",
   "1) Spawn all jobs in one Promise.all with distinct worktree lanes or targets and idempotency keys.",
@@ -89,19 +101,21 @@ export interface VpsMcpApp {
   context: ContextResolver;
   jobs: JobSupervisor;
   drive: DriveDataPlane;
+  pi: PiSupervisor;
   oauth: OAuthProvider;
   sandbox: CodeModeSandbox;
   handleFetch(req: Request): Promise<Response>;
   close(): void;
 }
 
-export function createVpsMcpApp(config: AppConfig): VpsMcpApp {
+export function createVpsMcpApp(config: AppConfig, deps?: { paseoDriver?: PaseoDriver }): VpsMcpApp {
   const transports = new TransportRegistry(config);
   const context = new ContextResolver();
   const jobs = new JobSupervisor(config, transports);
   const drive = new DriveDataPlane(config, transports);
+  const pi = new PiSupervisor(config, transports, { driver: deps?.paseoDriver });
   const oauth = new OAuthProvider(config);
-  const sandbox = new CodeModeSandbox({ config, transports, context, jobs, drive });
+  const sandbox = new CodeModeSandbox({ config, transports, context, jobs, drive, pi });
 
   const buildMcpServer = (): McpServer => {
     const server = new McpServer(
@@ -232,10 +246,12 @@ export function createVpsMcpApp(config: AppConfig): VpsMcpApp {
     context,
     jobs,
     drive,
+    pi,
     oauth,
     sandbox,
     handleFetch,
     close() {
+      pi.close();
       jobs.close();
       oauth.close();
     },

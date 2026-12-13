@@ -7,6 +7,17 @@ import { type AppConfig } from "./config.ts";
 import { type ContextResolver } from "./context.ts";
 import { type DriveDataPlane } from "./gdrive.ts";
 import { type JobStatus, type JobSupervisor, type SpawnJobOptions } from "./jobs.ts";
+import {
+  type PiConfigurePatch,
+  type PiPermitOptions,
+  type PiSendOptions,
+  type PiSpawnOptions,
+  type PiStatusOptions,
+  type PiSupervisor,
+  type PiTimelineCursor,
+  type PiWaitOptions,
+  type PiWorkflowOptions,
+} from "./pi.ts";
 import { type ImageMimeType, type TextEdit, type TransportRegistry } from "./transport.ts";
 
 /**
@@ -26,6 +37,7 @@ export interface SandboxDeps {
   context: ContextResolver;
   jobs: JobSupervisor;
   drive: DriveDataPlane;
+  pi: PiSupervisor;
 }
 
 export interface AttachedImage {
@@ -65,6 +77,12 @@ const READ_ONLY_OPS = new Set([
   "jobs.logs",
   "drive.ls",
   "drive.readText",
+  "pi.models",
+  "pi.list",
+  "pi.status",
+  "pi.wait",
+  "pi.subagent",
+  "pi.workflowStep",
 ]);
 
 let compiledWasmPromise: Promise<WebAssembly.Module> | null = null;
@@ -89,6 +107,9 @@ function buildGuestBootstrap(readOnly: boolean): string {
   const driveExpr = readOnly
     ? "__driveBase"
     : "{ ...__driveBase, push: (target, localPath, remotePath) => __call(\"drive.push\", { target, localPath, remotePath }), pull: (target, remotePath, localPath) => __call(\"drive.pull\", { target, remotePath, localPath }), publishManifest: (runId, payload) => __call(\"drive.publishManifest\", { runId, payload }) }";
+  const piExpr = readOnly
+    ? "__piBase"
+    : "{ ...__piBase, spawn: (opts) => __call(\"pi.spawn\", typeof opts === \"string\" ? { prompt: opts } : (opts || {})), send: (id, prompt, opts) => __call(\"pi.send\", { ...(opts || {}), id, prompt }), steer: (id, prompt, opts) => __call(\"pi.steer\", { ...(opts || {}), id, prompt }), followUp: (id, prompts, opts) => __call(\"pi.followUp\", { ...(opts || {}), id, prompts }), interrupt: (id, prompt, opts) => __call(\"pi.interrupt\", { ...(opts || {}), id, prompt }), configure: (id, patch) => __call(\"pi.configure\", { id, patch: patch || {} }), permit: (id, opts) => __call(\"pi.permit\", { ...(opts || {}), id }), workflow: (opts) => __call(\"pi.workflow\", typeof opts === \"string\" ? { script: opts } : (opts || {})), stop: (id, opts) => __call(\"pi.stop\", { ...(opts || {}), id }) }";
 
   return [
     "const __hc = globalThis.__hostCall;",
@@ -135,11 +156,20 @@ function buildGuestBootstrap(readOnly: boolean): string {
     "  ls: (remotePath) => __call(\"drive.ls\", { remotePath }),",
     "  readText: (remotePath, opts) => __call(\"drive.readText\", { remotePath, ...(opts || {}) }),",
     "};",
+    "const __piBase = {",
+    "  models: (opts) => __call(\"pi.models\", opts || {}),",
+    "  list: (opts) => __call(\"pi.list\", opts || {}),",
+    "  status: (id, opts) => __call(\"pi.status\", { ...(opts || {}), id }),",
+    "  wait: (ids, opts) => __call(\"pi.wait\", { ...(opts || {}), ids }),",
+    "  subagent: (id, subagentId, opts) => __call(\"pi.subagent\", { ...(opts || {}), id, subagentId }),",
+    "  workflowStep: (runId, stepKey, opts) => __call(\"pi.workflowStep\", { ...(opts || {}), runId, stepKey }),",
+    "};",
     "const vps = Object.freeze({",
     "  targets: () => __call(\"targets.list\", {}),",
     "  target: (name = \"local\") => __makeTarget(String(name)),",
     `  jobs: Object.freeze(${jobsExpr}),`,
     `  drive: Object.freeze(${driveExpr}),`,
+    `  pi: Object.freeze(${piExpr}),`,
     "});",
   ].join("\n");
 }
@@ -335,6 +365,103 @@ export class CodeModeSandbox {
             ? args.payload
             : {}) as Record<string, unknown>,
         );
+
+      case "pi.models":
+        return this.deps.pi.models({
+          cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+          refresh: Boolean(args.refresh),
+        });
+
+      case "pi.list":
+        return this.deps.pi.list({
+          status: typeof args.status === "string" ? args.status : undefined,
+          cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+          workspaceId: typeof args.workspaceId === "string" ? args.workspaceId : undefined,
+          includeArchived: Boolean(args.includeArchived),
+          allProviders: Boolean(args.allProviders),
+          limit: typeof args.limit === "number" ? args.limit : undefined,
+        });
+
+      case "pi.status":
+        return this.deps.pi.status(String(args.id ?? ""), {
+          tail: typeof args.tail === "number" ? args.tail : undefined,
+          cursor: args.cursor as PiStatusOptions["cursor"],
+          includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
+          includeWorkflows: typeof args.includeWorkflows === "boolean" ? args.includeWorkflows : undefined,
+        });
+
+      case "pi.wait":
+        return this.deps.pi.wait(
+          Array.isArray(args.ids) ? args.ids.map(String) : String(args.ids ?? ""),
+          {
+            mode: args.mode === "all" ? "all" : "any",
+            timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : undefined,
+            tail: typeof args.tail === "number" ? args.tail : undefined,
+            includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
+            includeWorkflows: typeof args.includeWorkflows === "boolean" ? args.includeWorkflows : undefined,
+          } satisfies PiWaitOptions,
+        );
+
+      case "pi.subagent":
+        return this.deps.pi.subagent(String(args.id ?? ""), String(args.subagentId ?? ""), {
+          tail: typeof args.tail === "number" ? args.tail : undefined,
+          cursor: args.cursor as PiTimelineCursor | undefined,
+        });
+
+      case "pi.workflowStep":
+        return this.deps.pi.workflowStep(String(args.runId ?? ""), String(args.stepKey ?? ""), {
+          asyncDir: typeof args.asyncDir === "string" ? args.asyncDir : undefined,
+          maxEntries: typeof args.maxEntries === "number" ? args.maxEntries : undefined,
+        });
+
+      case "pi.spawn":
+        return this.deps.pi.spawn(args as unknown as PiSpawnOptions);
+
+      case "pi.send":
+        return this.deps.pi.send(
+          String(args.id ?? ""),
+          String(args.prompt ?? ""),
+          args as unknown as PiSendOptions,
+        );
+
+      case "pi.steer":
+        return this.deps.pi.steer(
+          String(args.id ?? ""),
+          String(args.prompt ?? ""),
+          args as unknown as Omit<PiSendOptions, "behavior">,
+        );
+
+      case "pi.followUp":
+        return this.deps.pi.followUp(
+          String(args.id ?? ""),
+          Array.isArray(args.prompts) ? args.prompts.map(String) : String(args.prompts ?? ""),
+          args as unknown as Omit<PiSendOptions, "behavior">,
+        );
+
+      case "pi.interrupt":
+        return this.deps.pi.interrupt(
+          String(args.id ?? ""),
+          typeof args.prompt === "string" ? args.prompt : undefined,
+          args as unknown as Omit<PiSendOptions, "behavior">,
+        );
+
+      case "pi.configure":
+        return this.deps.pi.configure(
+          String(args.id ?? ""),
+          (args.patch && typeof args.patch === "object" ? args.patch : {}) as PiConfigurePatch,
+        );
+
+      case "pi.permit":
+        return this.deps.pi.permit(String(args.id ?? ""), args as unknown as PiPermitOptions);
+
+      case "pi.workflow":
+        return this.deps.pi.workflow(args as unknown as PiWorkflowOptions);
+
+      case "pi.stop":
+        return this.deps.pi.stop(String(args.id ?? ""), {
+          archive: Boolean(args.archive),
+          delete: Boolean(args.delete),
+        });
 
       default:
         throw new Error(`Unknown host operation: "${op}"`);

@@ -6,6 +6,7 @@ Single-binary Bun MCP server exposing a minimal Code Mode surface (`codemode_rea
 
 - **Isolated QuickJS-WASI Code Mode sandbox**: batch multi-VPS reads, filters, edits, and parallel job orchestration in one tool call with hard <=20s execution budgets (up to 96 host calls / 24 in-flight per script).
 - **Detached job supervisor (`bun:sqlite`)**: `setsid` process groups survive HTTP/SSH disconnects and service restarts; bounded `vps.jobs.wait` (<=20s slices) avoids gateway timeouts; optional `git worktree` lane isolation for parallel coding agents.
+- **Native Pi subagent & workflow orchestration (`vps.pi` via Paseo)**: spawn, inspect, steer, queue follow-ups, dynamically switch models/thinking levels, answer permissions, and run `pi-subagents` JS workflows co-visible in Paseo UI.
 - **Per-VPS `AGENTS.md` & Skill resolution**: reads each target VPS's own `AGENTS.md` chain and `SKILL.md` catalog live (with `realpath` symlink-escape checks).
 - **Native MCP image inspection (`t.image`)**: inspect local or remote PNG/JPEG/WebP/GIF images (<=5 MiB, magic-byte verified, up to 4 per call) directly as MCP image content blocks.
 - **Google Drive data plane (`rclone`)**: direct on target or Hub-relayed `push`/`pull`/`ls`/`publishManifest` with IPv4-only option to avoid broken IPv6 routes. **Always archive & compress directories or batches of small files into a single archive (e.g. `tar --zstd -cf`) before uploading.**
@@ -58,6 +59,8 @@ bun run build
 | `VPS_MCP_SINGLE_TOOL` | `false` | Expose only `codemode` instead of `codemode_read` + `codemode` |
 | `VPS_MCP_SCRIPT_TIMEOUT_MS` | `18000` | Default script timeout in ms (max `20000`) |
 | `VPS_MCP_MAX_OUTPUT_CHARS` | `24000` | Max inline output chars before spilling full output to disk |
+| `VPS_MCP_PASEO_ENDPOINT` | `127.0.0.1:6767` | Local Paseo daemon endpoint for `vps.pi` sessions |
+| `VPS_MCP_PASEO_HOME` | `~/.paseo` | Paseo home directory (reads `local-credential` live) |
 
 ### Target Allowlist (`targets.json`)
 
