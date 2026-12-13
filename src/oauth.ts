@@ -322,7 +322,7 @@ export class OAuthProvider {
       codeChallengeMethod = String(form.get("code_challenge_method") ?? "");
       scope = String(form.get("scope") ?? "mcp");
       responseType = String(form.get("response_type") ?? "code");
-      passphrase = String(form.get("passphrase") ?? "");
+      passphrase = String(form.get("passphrase") ?? "").trim();
       formCsrf = String(form.get("csrf_token") ?? "");
     }
 
@@ -417,6 +417,7 @@ export class OAuthProvider {
     status = 200,
   ): Response {
     const isHttps = this.config.publicUrl.startsWith("https://");
+    const redirectOrigin = new URL(p.redirectUri).origin;
     const cookie = `vps_mcp_csrf=${p.csrfToken}; HttpOnly; SameSite=Strict; Path=/oauth/authorize; Max-Age=600${isHttps ? "; Secure" : ""}`;
     const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Authorize vps-mcp</title>
@@ -445,7 +446,7 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
         "x-frame-options": "DENY",
-        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; frame-ancestors 'none'`,
         "set-cookie": cookie,
       },
     });

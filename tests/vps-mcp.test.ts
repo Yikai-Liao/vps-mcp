@@ -280,6 +280,9 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     );
     expect(getConsent.status).toBe(200);
     expect(getConsent.headers.get("x-frame-options")).toBe("DENY");
+    expect(getConsent.headers.get("content-security-policy")).toContain(
+      "form-action 'self' https://oauth-redirect.googleusercontent.com",
+    );
     const setCookie = getConsent.headers.get("set-cookie") ?? "";
     const csrfMatch = setCookie.match(/vps_mcp_csrf=([^;]+)/);
     expect(csrfMatch).not.toBeNull();
@@ -304,7 +307,7 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     form.set("scope", "mcp");
     form.set("response_type", "code");
     form.set("csrf_token", csrfToken);
-    form.set("passphrase", "test-admin-secret-12345");
+    form.set("passphrase", "  test-admin-secret-12345 \n");
     const authRes = await app.handleFetch(
       new Request("https://mcp.example.test/oauth/authorize", {
         method: "POST",
