@@ -280,9 +280,9 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     );
     expect(getConsent.status).toBe(200);
     expect(getConsent.headers.get("x-frame-options")).toBe("DENY");
-    expect(getConsent.headers.get("content-security-policy")).toContain(
-      "form-action 'self' https://oauth-redirect.googleusercontent.com",
-    );
+    const csp = getConsent.headers.get("content-security-policy") ?? "";
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).not.toContain("form-action");
     const setCookie = getConsent.headers.get("set-cookie") ?? "";
     const csrfMatch = setCookie.match(/vps_mcp_csrf=([^;]+)/);
     expect(csrfMatch).not.toBeNull();

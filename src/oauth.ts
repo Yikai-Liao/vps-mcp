@@ -271,7 +271,13 @@ export class OAuthProvider {
         400,
       );
     }
-    const isPublic = body.token_endpoint_auth_method === "none";
+    const requestedAuth = body.token_endpoint_auth_method;
+    const isPublic = requestedAuth === "none";
+    const authMethod = isPublic
+      ? "none"
+      : requestedAuth === "client_secret_basic"
+        ? "client_secret_basic"
+        : "client_secret_post";
     const clientId = `mcp_${randomToken(18)}`;
     const clientSecret = isPublic ? null : randomToken(32);
     const clientName = String(body.client_name ?? "gemini-client").slice(0, 80);
@@ -283,6 +289,7 @@ export class OAuthProvider {
       )
       .run(clientId, clientSecret ? sha256Hex(clientSecret) : null, clientName, JSON.stringify(uris), Date.now());
 
+    console.info(`[oauth] register client=${clientId} name=${clientName} auth=${authMethod}`);
     return jsonResponse(
       {
         client_id: clientId,
@@ -291,7 +298,7 @@ export class OAuthProvider {
         redirect_uris: uris,
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
-        token_endpoint_auth_method: isPublic ? "none" : "client_secret_post",
+        token_endpoint_auth_method: authMethod,
       },
       201,
     );
@@ -400,7 +407,14 @@ export class OAuthProvider {
     const dest = new URL(redirectUri);
     dest.searchParams.set("code", code);
     if (state) dest.searchParams.set("state", state);
-    return Response.redirect(dest.toString(), 302);
+    console.info(`[oauth] authorize approved client=${clientId} redirect=${dest.origin}`);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: dest.toString(),
+        "cache-control": "no-store",
+      },
+    });
   }
 
   private renderConsentForm(
@@ -417,7 +431,6 @@ export class OAuthProvider {
     status = 200,
   ): Response {
     const isHttps = this.config.publicUrl.startsWith("https://");
-    const redirectOrigin = new URL(p.redirectUri).origin;
     const cookie = `vps_mcp_csrf=${p.csrfToken}; HttpOnly; SameSite=Strict; Path=/oauth/authorize; Max-Age=600${isHttps ? "; Secure" : ""}`;
     const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Authorize vps-mcp</title>
@@ -440,13 +453,15 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
 <label>Admin Secret<input type="password" name="passphrase" required autofocus></label>
 <button type="submit">Approve Access</button>
 </form></body></html>`;
+    // Omit form-action: Chromium enforces form-action across the entire post-submit 302 redirect
+    // chain, blocking Google's secondary redirect from oauth-redirect.googleusercontent.com back to Gemini.
     return new Response(html, {
       status,
       headers: {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
         "x-frame-options": "DENY",
-        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}; frame-ancestors 'none'`,
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'self'; frame-ancestors 'none'",
         "set-cookie": cookie,
       },
     });
@@ -531,6 +546,7 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
 
     const auth = this.extractClientAuth(req, body);
     if (!auth || !auth.clientId || !this.verifyClient(auth.clientId, auth.clientSecret)) {
+      console.warn(`[oauth] token rejected: invalid_client client=${auth?.clientId ?? "none"}`);
       return jsonResponse({ error: "invalid_client" }, 401);
     }
     const { clientId } = auth;
@@ -570,10 +586,12 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
       if (consume.changes !== 1) {
         // Code replay detected: revoke existing tokens for this client.
         this.db.query("UPDATE oauth_tokens SET revoked = 1 WHERE client_id = ?").run(clientId);
+        console.warn(`[oauth] token rejected: code_replay client=${clientId}`);
         return jsonResponse({ error: "invalid_grant" }, 400);
       }
 
       const { accessToken, refreshToken } = this.issueTokens(clientId, row.scope);
+      console.info(`[oauth] token issued grant=authorization_code client=${clientId}`);
       return jsonResponse({
         access_token: accessToken,
         token_type: "Bearer",
