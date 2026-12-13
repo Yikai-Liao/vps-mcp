@@ -369,10 +369,12 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       }),
     );
     expect(tokRes.status).toBe(200);
-    const { access_token, refresh_token } = (await tokRes.json()) as {
+    const { access_token, refresh_token, expires_in } = (await tokRes.json()) as {
       access_token: string;
       refresh_token: string;
+      expires_in: number;
     };
+    expect(expires_in).toBe(7 * 24 * 3600);
 
     // 10. Stateless /mcp rejects GET with 405
     const getMcp = await app.handleFetch(
@@ -416,7 +418,8 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     const callJson = (await callRes.json()) as { result: { content: Array<{ text: string }> } };
     expect(callJson.result.content[0]!.text).toBe("1");
 
-    // 12. Rotating refresh token works, and replaying old refresh token revokes the new token too!
+    // 12. Rotating refresh token works; immediate concurrent retry within grace window does NOT revoke new token,
+    //     while a delayed replay outside grace window revokes the whole client token family.
     const refreshRes = await app.handleFetch(
       new Request("https://mcp.example.test/oauth/token", {
         method: "POST",
@@ -430,11 +433,16 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       }),
     );
     expect(refreshRes.status).toBe(200);
-    const refreshed = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+    const refreshed = (await refreshRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      expires_in: number;
+    };
     expect(refreshed.refresh_token).not.toBe(refresh_token);
+    expect(refreshed.expires_in).toBe(7 * 24 * 3600);
 
-    // Replay old refresh_token -> must fail AND revoke refreshed.access_token
-    const replay = await app.handleFetch(
+    // Immediate retry within 30s grace window -> fails 400 but preserves newly issued access_token
+    const concurrentRetry = await app.handleFetch(
       new Request("https://mcp.example.test/oauth/token", {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -446,13 +454,42 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
         }),
       }),
     );
-    expect(replay.status).toBe(400);
+    expect(concurrentRetry.status).toBe(400);
+
+    const stillValid = await app.handleFetch(
+      new Request("https://mcp.example.test/mcp", {
+        method: "POST",
+        headers: { ...mcpHeaders, authorization: `Bearer ${refreshed.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+      }),
+    );
+    expect(stillValid.status).toBe(200);
+
+    // Backdate revoked_at beyond 30s grace window -> delayed replay MUST revoke entire token family
+    const { Database } = await import("bun:sqlite");
+    const oauthDb = new Database(join(app.config.dataDir, "oauth.sqlite"));
+    oauthDb.query("UPDATE oauth_tokens SET revoked_at = revoked_at - 120 WHERE revoked = 1").run();
+    oauthDb.close();
+
+    const delayedReplay = await app.handleFetch(
+      new Request("https://mcp.example.test/oauth/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id,
+          client_secret,
+          refresh_token,
+        }),
+      }),
+    );
+    expect(delayedReplay.status).toBe(400);
 
     const afterReplay = await app.handleFetch(
       new Request("https://mcp.example.test/mcp", {
         method: "POST",
         headers: { ...mcpHeaders, authorization: `Bearer ${refreshed.access_token}` },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} }),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list", params: {} }),
       }),
     );
     expect(afterReplay.status).toBe(401);

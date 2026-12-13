@@ -16,8 +16,6 @@ import { type AppConfig } from "./config.ts";
  * - Consent endpoint enforces clickjacking headers, CSRF cookie binding, and brute-force rate limiting.
  */
 
-const ACCESS_TTL_SEC = 3600;
-const REFRESH_TTL_SEC = 90 * 24 * 3600;
 const CODE_TTL_SEC = 120;
 const MAX_DCR_CLIENTS = 50;
 const MAX_CONSENT_FAILURES = 5;
@@ -119,9 +117,15 @@ export class OAuthProvider {
         client_id TEXT NOT NULL,
         scope TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
-        revoked INTEGER NOT NULL DEFAULT 0
+        revoked INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER
       )
     `);
+    // Backward-compatible migration for existing oauth.sqlite databases.
+    const cols = this.db.query<{ name: string }, []>("PRAGMA table_info(oauth_tokens)").all();
+    if (!cols.some((c) => c.name === "revoked_at")) {
+      this.db.run("ALTER TABLE oauth_tokens ADD COLUMN revoked_at INTEGER");
+    }
 
     if (config.staticClientId) {
       const secretHash = config.staticClientSecret ? sha256Hex(config.staticClientSecret) : null;
@@ -527,16 +531,16 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
     const refreshToken = randomToken(40);
     this.db
       .query(
-        `INSERT INTO oauth_tokens (token_hash, kind, client_id, scope, expires_at, revoked)
-         VALUES (?, 'access', ?, ?, ?, 0)`,
+        `INSERT INTO oauth_tokens (token_hash, kind, client_id, scope, expires_at, revoked, revoked_at)
+         VALUES (?, 'access', ?, ?, ?, 0, NULL)`,
       )
-      .run(sha256Hex(accessToken), clientId, scope, now + ACCESS_TTL_SEC);
+      .run(sha256Hex(accessToken), clientId, scope, now + this.config.accessTokenTtlSec);
     this.db
       .query(
-        `INSERT INTO oauth_tokens (token_hash, kind, client_id, scope, expires_at, revoked)
-         VALUES (?, 'refresh', ?, ?, ?, 0)`,
+        `INSERT INTO oauth_tokens (token_hash, kind, client_id, scope, expires_at, revoked, revoked_at)
+         VALUES (?, 'refresh', ?, ?, ?, 0, NULL)`,
       )
-      .run(sha256Hex(refreshToken), clientId, scope, now + REFRESH_TTL_SEC);
+      .run(sha256Hex(refreshToken), clientId, scope, now + this.config.refreshTokenTtlSec);
     return { accessToken, refreshToken };
   }
 
@@ -591,11 +595,11 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
       }
 
       const { accessToken, refreshToken } = this.issueTokens(clientId, row.scope);
-      console.info(`[oauth] token issued grant=authorization_code client=${clientId}`);
+      console.info(`[oauth] token issued grant=authorization_code client=${clientId} ttl=${this.config.accessTokenTtlSec}s`);
       return jsonResponse({
         access_token: accessToken,
         token_type: "Bearer",
-        expires_in: ACCESS_TTL_SEC,
+        expires_in: this.config.accessTokenTtlSec,
         refresh_token: refreshToken,
         scope: row.scope,
       });
@@ -606,32 +610,42 @@ ${p.error ? `<p class="err">${escapeHtml(p.error)}</p>` : ""}
       if (!refresh) return jsonResponse({ error: "invalid_request" }, 400);
       const hash = sha256Hex(refresh);
       const row = this.db
-        .query<{ client_id: string; scope: string; expires_at: number; revoked: number }, [string]>(
-          "SELECT client_id, scope, expires_at, revoked FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'",
+        .query<{ client_id: string; scope: string; expires_at: number; revoked: number; revoked_at: number | null }, [string]>(
+          "SELECT client_id, scope, expires_at, revoked, revoked_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'",
         )
         .get(hash);
       if (!row || row.client_id !== clientId || row.expires_at <= now) {
         return jsonResponse({ error: "invalid_grant" }, 400);
       }
       if (row.revoked !== 0) {
-        // Replay of rotated/revoked refresh token: revoke entire client token family.
-        this.db.query("UPDATE oauth_tokens SET revoked = 1 WHERE client_id = ?").run(clientId);
+        const withinGrace =
+          this.config.refreshGraceSec > 0 &&
+          row.revoked_at !== null &&
+          now - row.revoked_at <= this.config.refreshGraceSec;
+        if (withinGrace) {
+          console.warn(`[oauth] concurrent refresh ignored within grace window client=${clientId}`);
+          return jsonResponse({ error: "invalid_grant" }, 400);
+        }
+        // Delayed replay of rotated/revoked refresh token: revoke entire client token family.
+        console.warn(`[oauth] refresh replay detected; revoking token family client=${clientId}`);
+        this.db.query("UPDATE oauth_tokens SET revoked = 1, revoked_at = ? WHERE client_id = ? AND revoked = 0").run(now, clientId);
         return jsonResponse({ error: "invalid_grant" }, 400);
       }
 
       const rotate = this.db
-        .query("UPDATE oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0")
-        .run(hash);
+        .query("UPDATE oauth_tokens SET revoked = 1, revoked_at = ? WHERE token_hash = ? AND revoked = 0")
+        .run(now, hash);
       if (rotate.changes !== 1) {
-        this.db.query("UPDATE oauth_tokens SET revoked = 1 WHERE client_id = ?").run(clientId);
+        console.warn(`[oauth] concurrent refresh race on rotate client=${clientId}`);
         return jsonResponse({ error: "invalid_grant" }, 400);
       }
 
       const { accessToken, refreshToken } = this.issueTokens(clientId, row.scope);
+      console.info(`[oauth] token issued grant=refresh_token client=${clientId} ttl=${this.config.accessTokenTtlSec}s`);
       return jsonResponse({
         access_token: accessToken,
         token_type: "Bearer",
-        expires_in: ACCESS_TTL_SEC,
+        expires_in: this.config.accessTokenTtlSec,
         refresh_token: refreshToken,
         scope: row.scope,
       });

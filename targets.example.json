@@ -4,7 +4,7 @@
       "name": "local",
       "kind": "local",
       "defaultCwd": "/root/code",
-      "maxJobs": 6,
+      "maxJobs": 16,
       "heavyBuildCmd": "/usr/local/bin/heavy-build",
       "hasRclone": true
     },

@@ -139,12 +139,33 @@ export class DriveDataPlane {
   }
 
   private async runLocalRclone(args: string[], timeoutMs = 15_000): Promise<string> {
-    return runBoundedTool(["rclone", ...args], this.localEnv(), timeoutMs, "rclone");
+    const netFlags = [
+      ...(this.appConfig.rcloneIpv4Only ? ["--bind", "0.0.0.0"] : []),
+      "--contimeout",
+      "5s",
+      "--timeout",
+      "10s",
+      "--retries",
+      "1",
+      "--low-level-retries",
+      "2",
+    ];
+    return runBoundedTool(["rclone", ...netFlags, ...args], this.localEnv(), timeoutMs, "rclone");
   }
 
   async ls(remotePath = ""): Promise<DriveEntry[]> {
     const target = this.resolveRemote(remotePath);
-    const raw = await this.runLocalRclone(["lsjson", "--no-modtime", "--", target]);
+    let raw: string;
+    try {
+      raw = await this.runLocalRclone(["lsjson", "--no-modtime", "--", target]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Treat an uninitialized bridge root as an empty directory rather than a hard failure.
+      if (!remotePath.trim() && (msg.includes("directory not found") || msg.includes("exit 3"))) {
+        return [];
+      }
+      throw err;
+    }
     const items = JSON.parse(raw || "[]") as RcloneLsJsonItem[];
     return items.map((it) => ({
       name: it.Name,

@@ -46,8 +46,8 @@ export interface SandboxResult {
   error?: string;
 }
 
-const MAX_CALLS_PER_SCRIPT = 64;
-const MAX_CONCURRENT_CALLS = 16;
+const MAX_CALLS_PER_SCRIPT = 96;
+const MAX_CONCURRENT_CALLS = 24;
 const MAX_IMAGES_PER_SCRIPT = 4;
 const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 

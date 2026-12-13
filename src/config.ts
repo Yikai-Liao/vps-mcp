@@ -36,8 +36,12 @@ export interface AppConfig {
   rcloneRemote: string;
   driveRoot: string;
   allowUnscopedDrive: boolean;
+  rcloneIpv4Only: boolean;
   authMode: "oauth" | "none";
   adminSecret: string;
+  accessTokenTtlSec: number;
+  refreshTokenTtlSec: number;
+  refreshGraceSec: number;
   staticClientId?: string;
   staticClientSecret?: string;
   staticClientRedirectUris: string[];
@@ -57,7 +61,7 @@ const DEFAULT_LOCAL_TARGET: TargetConfig = {
   name: "local",
   kind: "local",
   defaultCwd: "/root/code",
-  maxJobs: 6,
+  maxJobs: 16,
   heavyBuildCmd: existsSync("/usr/local/bin/heavy-build")
     ? "/usr/local/bin/heavy-build"
     : undefined,
@@ -109,7 +113,7 @@ function loadTargets(targetsPath: string): Map<string, TargetConfig> {
       kind: item.kind,
       sshHost,
       defaultCwd: item.defaultCwd ?? (item.kind === "local" ? "/root/code" : "/root"),
-      maxJobs: Math.max(1, Math.min(32, item.maxJobs ?? 6)),
+      maxJobs: Math.max(1, Math.min(64, item.maxJobs ?? 16)),
       heavyBuildCmd: item.heavyBuildCmd,
       hasRclone: item.hasRclone !== undefined ? item.hasRclone : item.kind === "local" ? true : undefined,
       skillDirs: item.skillDirs,
@@ -177,8 +181,19 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
     ),
     allowUnscopedDrive:
       overrides?.allowUnscopedDrive ?? parseBool(process.env.VPS_MCP_ALLOW_UNSCOPED_DRIVE, false),
+    rcloneIpv4Only:
+      overrides?.rcloneIpv4Only ?? parseBool(process.env.VPS_MCP_RCLONE_IPV4, true),
     authMode,
     adminSecret,
+    accessTokenTtlSec:
+      overrides?.accessTokenTtlSec ??
+      parseIntClamped(process.env.VPS_MCP_ACCESS_TTL_SEC, 7 * 24 * 3600, 60, 30 * 24 * 3600),
+    refreshTokenTtlSec:
+      overrides?.refreshTokenTtlSec ??
+      parseIntClamped(process.env.VPS_MCP_REFRESH_TTL_SEC, 90 * 24 * 3600, 3600, 365 * 24 * 3600),
+    refreshGraceSec:
+      overrides?.refreshGraceSec ??
+      parseIntClamped(process.env.VPS_MCP_REFRESH_GRACE_SEC, 30, 0, 300),
     staticClientId: overrides?.staticClientId ?? process.env.VPS_MCP_OAUTH_CLIENT_ID ?? undefined,
     staticClientSecret:
       overrides?.staticClientSecret ?? process.env.VPS_MCP_OAUTH_CLIENT_SECRET ?? undefined,
