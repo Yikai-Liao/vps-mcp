@@ -5,7 +5,6 @@ import { type Deferred, QuickJS } from "quickjs-wasi";
 import quickjsWasmAsset from "quickjs-wasi/quickjs.wasm" with { type: "file" };
 import { type AppConfig } from "./config.ts";
 import { type ContextResolver } from "./context.ts";
-import { type DriveDataPlane } from "./gdrive.ts";
 import { type JobStatus, type JobSupervisor, type SpawnJobOptions } from "./jobs.ts";
 import {
   type PiConfigurePatch,
@@ -35,7 +34,6 @@ export interface SandboxDeps {
   transports: TransportRegistry;
   context: ContextResolver;
   jobs: JobSupervisor;
-  drive: DriveDataPlane;
   pi: PiSupervisor;
 }
 
@@ -116,13 +114,6 @@ function buildGuestBootstrap(): string {
     '    logs: (id, opts) => __call("jobs.logs", { id, ...(opts || {}) }),',
     '    spawn: (target, cmd, opts) => __call("jobs.spawn", { target, cmd, ...(opts || {}) }),',
     '    cancel: (id, opts) => __call("jobs.cancel", { id, ...(opts || {}) }),',
-    "  }),",
-    "  drive: Object.freeze({",
-    '    ls: (remotePath) => __call("drive.ls", { remotePath }),',
-    '    readText: (remotePath, opts) => __call("drive.readText", { remotePath, ...(opts || {}) }),',
-    '    push: (target, localPath, remotePath) => __call("drive.push", { target, localPath, remotePath }),',
-    '    pull: (target, remotePath, localPath) => __call("drive.pull", { target, remotePath, localPath }),',
-    '    publishManifest: (runId, payload) => __call("drive.publishManifest", { runId, payload }),',
     "  }),",
     "  pi: Object.freeze({",
     '    models: (opts) => __call("pi.models", opts || {}),',
@@ -303,36 +294,6 @@ export class CodeModeSandbox {
         return this.deps.jobs.cancel(String(args.id ?? ""), {
           removeWorktree: Boolean(args.removeWorktree),
         });
-
-      case "drive.ls":
-        return this.deps.drive.ls(typeof args.remotePath === "string" ? args.remotePath : "");
-
-      case "drive.readText":
-        return this.deps.drive.readText(String(args.remotePath ?? ""), {
-          maxBytes: typeof args.maxBytes === "number" ? args.maxBytes : undefined,
-        });
-
-      case "drive.push":
-        return this.deps.drive.push(
-          targetName,
-          String(args.localPath ?? ""),
-          String(args.remotePath ?? ""),
-        );
-
-      case "drive.pull":
-        return this.deps.drive.pull(
-          targetName,
-          String(args.remotePath ?? ""),
-          String(args.localPath ?? ""),
-        );
-
-      case "drive.publishManifest":
-        return this.deps.drive.publishManifest(
-          String(args.runId ?? ""),
-          (args.payload && typeof args.payload === "object" && !Array.isArray(args.payload)
-            ? args.payload
-            : {}) as Record<string, unknown>,
-        );
 
       case "pi.models":
         return this.deps.pi.models({

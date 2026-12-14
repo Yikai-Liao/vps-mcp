@@ -20,8 +20,6 @@ export interface TargetConfig {
   maxJobs: number;
   /** Optional wrapper command for heavy builds (e.g. /usr/local/bin/heavy-build). */
   heavyBuildCmd?: string;
-  /** Whether rclone with the configured remote is available directly on this target. */
-  hasRclone?: boolean;
   /** Extra skill directories to scan on this target (in addition to defaults). */
   skillDirs?: string[];
 }
@@ -33,10 +31,6 @@ export interface AppConfig {
   dataDir: string;
   tmpDir: string;
   sshControlDir: string;
-  rcloneRemote: string;
-  driveRoot: string;
-  allowUnscopedDrive: boolean;
-  rcloneIpv4Only: boolean;
   authMode: "oauth" | "none";
   adminSecret: string;
   accessTokenTtlSec: number;
@@ -67,7 +61,6 @@ const DEFAULT_LOCAL_TARGET: TargetConfig = {
   heavyBuildCmd: existsSync("/usr/local/bin/heavy-build")
     ? "/usr/local/bin/heavy-build"
     : undefined,
-  hasRclone: true,
 };
 
 function parseBool(v: string | undefined, fallback: boolean): boolean {
@@ -117,7 +110,6 @@ function loadTargets(targetsPath: string): Map<string, TargetConfig> {
       defaultCwd: item.defaultCwd ?? (item.kind === "local" ? "/root/code" : "/root"),
       maxJobs: Math.max(1, Math.min(64, item.maxJobs ?? 16)),
       heavyBuildCmd: item.heavyBuildCmd,
-      hasRclone: item.hasRclone !== undefined ? item.hasRclone : item.kind === "local" ? true : undefined,
       skillDirs: item.skillDirs,
     });
   }
@@ -134,7 +126,6 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
   mkdirSync(sshControlDir, { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "jobs"), { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "outputs"), { recursive: true, mode: 0o700 });
-  mkdirSync(join(dataDir, "staging"), { recursive: true, mode: 0o700 });
 
   // Ensure SQLite temp tables and all spawned tools avoid /tmp.
   process.env.TMPDIR = tmpDir;
@@ -176,15 +167,6 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
     dataDir,
     tmpDir,
     sshControlDir,
-    rcloneRemote: overrides?.rcloneRemote ?? process.env.VPS_MCP_RCLONE_REMOTE ?? "gdrive",
-    driveRoot: (overrides?.driveRoot ?? process.env.VPS_MCP_DRIVE_ROOT ?? "vps-bridge").replace(
-      /^\/+|\/+$/g,
-      "",
-    ),
-    allowUnscopedDrive:
-      overrides?.allowUnscopedDrive ?? parseBool(process.env.VPS_MCP_ALLOW_UNSCOPED_DRIVE, false),
-    rcloneIpv4Only:
-      overrides?.rcloneIpv4Only ?? parseBool(process.env.VPS_MCP_RCLONE_IPV4, true),
     authMode,
     adminSecret,
     accessTokenTtlSec:

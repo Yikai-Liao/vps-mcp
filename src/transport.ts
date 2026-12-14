@@ -73,7 +73,6 @@ export interface TargetProbe {
   online: boolean;
   defaultCwd: string;
   maxJobs: number;
-  hasRclone: boolean;
   hostname?: string;
   loadAvg?: string;
   error?: string;
@@ -545,7 +544,6 @@ export class LocalTransport implements TargetTransport {
       online: res.exitCode === 0,
       defaultCwd: this.config.defaultCwd,
       maxJobs: this.config.maxJobs,
-      hasRclone: Boolean(this.config.hasRclone),
       hostname: lines[0]?.trim(),
       loadAvg: lines[1]?.trim(),
     };
@@ -598,7 +596,7 @@ export class LocalTransport implements TargetTransport {
     }
     if (st.size > MAX_IMAGE_READ_BYTES) {
       throw new Error(
-        `Image too large (${st.size} bytes > ${MAX_IMAGE_READ_BYTES} byte inline limit): ${full}. Use vps.drive.push() instead.`,
+        `Image too large (${st.size} bytes > ${MAX_IMAGE_READ_BYTES} byte inline limit): ${full}. Resize or inspect it via the mounted filesystem instead.`,
       );
     }
     const buf = readFileSync(full);
@@ -892,7 +890,7 @@ export class SshTransport implements TargetTransport {
 
   async probe(): Promise<TargetProbe> {
     const res = await this.runRemote(
-      "hostname && (cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime) && (command -v rclone >/dev/null 2>&1 && echo RCLONE=1 || echo RCLONE=0)",
+      "hostname && (cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)",
       { timeoutMs: 8_000 },
     );
     if (res.exitCode !== 0) {
@@ -902,7 +900,6 @@ export class SshTransport implements TargetTransport {
         online: false,
         defaultCwd: this.config.defaultCwd,
         maxJobs: this.config.maxJobs,
-        hasRclone: Boolean(this.config.hasRclone),
         error: (res.stderr || res.stdout || `ssh exit ${res.exitCode}`).trim(),
       };
     }
@@ -913,7 +910,6 @@ export class SshTransport implements TargetTransport {
       online: true,
       defaultCwd: this.config.defaultCwd,
       maxJobs: this.config.maxJobs,
-      hasRclone: this.config.hasRclone ?? lines.some((l) => l.trim() === "RCLONE=1"),
       hostname: lines[0]?.trim(),
       loadAvg: lines[1]?.trim(),
     };

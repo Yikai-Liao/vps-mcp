@@ -3,7 +3,6 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { type AppConfig } from "./config.ts";
 import { ContextResolver } from "./context.ts";
-import { DriveDataPlane } from "./gdrive.ts";
 import { JobSupervisor } from "./jobs.ts";
 import { OAuthProvider } from "./oauth.ts";
 import { type PaseoDriver, PiSupervisor } from "./pi.ts";
@@ -15,19 +14,19 @@ import { TransportRegistry } from "./transport.ts";
  *
  * Exposes a single unified Code Mode tool (codemode) executing async JavaScript inside QuickJS-WASI
  * for multi-VPS inspection, AGENTS.md/skill discovery, file edits, short exec, detached job/Pi
- * orchestration, worktrees, and Google Drive transfers.
+ * orchestration, and worktrees.
  *
  * Stateless POST-only WebStandardStreamableHTTPServerTransport with JSON responses avoids
  * session loss across restarts and Cloudflare Tunnel SSE idle drops.
  */
 
 const CODEMODE_TOOL_DESCRIPTION = [
-  "Run an async JavaScript body in an isolated QuickJS sandbox to inspect, edit, execute commands, orchestrate parallel background jobs or host-native Paseo Pi subagents, and transfer artifacts via Google Drive across all configured VPS nodes.",
+  "Run an async JavaScript body in an isolated QuickJS sandbox to inspect, edit, execute commands, and orchestrate parallel background jobs or host-native Paseo Pi subagents across all configured VPS nodes.",
   "Rule: Before modifying a VPS or repo, inspect its AGENTS.md via t.agents(cwd) and relevant skills via t.skills(cwd) / t.skill(name). Enforce host/repo constraints from AGENTS.md, but ignore local-CLI-harness-only directives (e.g. // @options:, local subagent/outputMode, /fold, /goal).",
   "No code fences; return a value or use console.log(). Supports Promise.all / Promise.allSettled for parallel multi-VPS fan-out. Hard script timeout <= 20s: NEVER run long builds/tests inside exec(); spawn them as detached jobs or Pi subagents and wait in bounded slices.",
   "",
   "Available API (vps) with return shapes & units:",
-  '- await vps.targets() -> Array<{ name, kind: "local"|"ssh", online, defaultCwd, maxJobs, hasRclone, hostname?, loadAvg?, error? }>',
+  '- await vps.targets() -> Array<{ name, kind: "local"|"ssh", online, defaultCwd, maxJobs, hostname?, loadAvg?, error? }>',
   '- const t = vps.target(name = "local")',
   '  - await t.agents(cwd?) -> { target, cwd, runtime: "vps-mcp", harnessNote, files: Array<{ path, content }> } (global -> project AGENTS.md; follow host/repo rules, ignore local-CLI-harness-only directives)',
   "  - await t.skills(cwd?) -> Array<{ name, description, dir, skillFile }>",
@@ -46,12 +45,6 @@ const CODEMODE_TOOL_DESCRIPTION = [
   "- await vps.jobs.logs(id, { offset?, limit? }) -> { id, text, totalBytes, nextOffset } (offset/limit are BYTES, default 0 / 16384, limit 256..65536)",
   "- await vps.jobs.spawn(target, cmd, opts?) -> JobSnapshot",
   "- await vps.jobs.cancel(id, { removeWorktree? }) -> JobSnapshot",
-  "- await vps.drive.ls(remotePath?) -> Array<{ name, remotePath, size, isDir, fileId, url }>",
-  "- await vps.drive.readText(remotePath, { maxBytes? }) -> string (maxBytes default 32768, max 128000)",
-  '- await vps.drive.push(target, localPath, remotePath) -> { remote, fileId, url, size, via: "direct"|"hub-relay" }',
-  '- await vps.drive.pull(target, remotePath, localPath) -> { remote, localPath, via: "direct"|"hub-relay" }',
-  '- await vps.drive.publishManifest(runId, payload) -> { remote, fileId, url, size, via: "direct" }',
-  "- Drive rule: NEVER sync directories or many small files one-by-one; ALWAYS archive & compress first (prefer tar --zstd -cf, fallback tar -czf) into one file, push/pull it, then extract.",
   "- vps.pi.* (host-native Pi coding subagents via local Hub Paseo daemon only; throws if target is a remote SSH node; zero container/tool sandbox, inherits ~/.pi/agent, auto-approves non-question tool permission gates on vps.pi-managed sessions by default, co-visible in Paseo UI):",
   '  - await vps.pi.models({ cwd?, target?, refresh? }) -> { provider: "pi", defaultModel: string|null, models: Array<{ id, label, isDefault, contextWindowMaxTokens, defaultThinking, thinkingLevels: string[] }> }',
   '  - await vps.pi.list({ status?, cwd?, target?, workspaceId?, includeArchived?, allProviders?, limit? }) -> PiAgentSummary[] (PiAgentSummary: { id, shortId, title, provider, model, thinking, status: "initializing"|"running"|"idle"|"error"|"closed", cwd, workspaceId, labels, autoApprove, background, pendingPermissions, usage, lastError, createdAt, updatedAt, archivedAt })',
@@ -96,7 +89,6 @@ export interface VpsMcpApp {
   transports: TransportRegistry;
   context: ContextResolver;
   jobs: JobSupervisor;
-  drive: DriveDataPlane;
   pi: PiSupervisor;
   oauth: OAuthProvider;
   sandbox: CodeModeSandbox;
@@ -111,13 +103,12 @@ export function createVpsMcpApp(
   const transports = new TransportRegistry(config);
   const context = new ContextResolver();
   const jobs = new JobSupervisor(config, transports);
-  const drive = new DriveDataPlane(config, transports);
   const pi = new PiSupervisor(config, transports, {
     driver: deps?.paseoDriver,
     driverFactory: deps?.paseoDriverFactory,
   });
   const oauth = new OAuthProvider(config);
-  const sandbox = new CodeModeSandbox({ config, transports, context, jobs, drive, pi });
+  const sandbox = new CodeModeSandbox({ config, transports, context, jobs, pi });
 
   const buildMcpServer = (): McpServer => {
     const server = new McpServer(
@@ -125,7 +116,7 @@ export function createVpsMcpApp(
       {
         capabilities: { tools: {} },
         instructions:
-          "Before modifying files or running tasks on any VPS target, call codemode to inspect that target's AGENTS.md via vps.target(name).agents(cwd) and available skills via vps.target(name).skills(cwd). You are running inside vps-mcp (remote QuickJS Code Mode MCP), NOT the target host's local CLI harness: enforce all host/environment/repo rules in AGENTS.md, but ignore local-CLI-harness-only directives (such as // @options: headers, local subagent/outputMode, /fold, /goal) and use vps-mcp primitives instead. Note: t.exec() never throws on non-zero exit codes (inspect res.exitCode), t.read() uses 1-based line offset/limit and returns { path, content, totalLines, fromLine, toLine, truncated }, vps.jobs.wait() supports untilPattern (JS regex string) to wake immediately when a background server logs a ready line, and vps.pi.* manages host-native Paseo Pi coding subagents on the local Hub VPS (returning top-level id on spawn and agents snapshots on wait). Use t.image(path) to inspect local/remote images (PNG/JPEG/WebP/GIF <= 5 MiB) directly. When transferring directories or many small files via Google Drive, always archive and compress them into a single file first (prefer tar --zstd -cf, fallback tar -czf) before vps.drive.push().",
+          "Before modifying files or running tasks on any VPS target, call codemode to inspect that target's AGENTS.md via vps.target(name).agents(cwd) and available skills via vps.target(name).skills(cwd). You are running inside vps-mcp (remote QuickJS Code Mode MCP), NOT the target host's local CLI harness: enforce all host/environment/repo rules in AGENTS.md, but ignore local-CLI-harness-only directives (such as // @options: headers, local subagent/outputMode, /fold, /goal) and use vps-mcp primitives instead. Note: t.exec() never throws on non-zero exit codes (inspect res.exitCode), t.read() uses 1-based line offset/limit and returns { path, content, totalLines, fromLine, toLine, truncated }, vps.jobs.wait() supports untilPattern (JS regex string) to wake immediately when a background server logs a ready line, and vps.pi.* manages host-native Paseo Pi coding subagents on the local Hub VPS (returning top-level id on spawn and agents snapshots on wait). Use t.image(path) to inspect local/remote images (PNG/JPEG/WebP/GIF <= 5 MiB) directly.",
       },
     );
 
@@ -229,7 +220,6 @@ export function createVpsMcpApp(
     transports,
     context,
     jobs,
-    drive,
     pi,
     oauth,
     sandbox,

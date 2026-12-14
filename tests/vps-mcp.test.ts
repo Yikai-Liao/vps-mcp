@@ -61,7 +61,6 @@ beforeAll(async () => {
         kind: "local" as const,
         defaultCwd: WORKSPACE,
         maxJobs: 6,
-        hasRclone: true,
       },
     ],
   ]);
@@ -175,7 +174,7 @@ describe("CodeModeSandbox & LocalTransport", () => {
     expect(res.durationMs).toBeLessThan(3500);
   });
 
-  test("SshTransport quotes remoteScript safely and DriveDataPlane blocks unscoped remote prefix", () => {
+  test("SshTransport quotes remoteScript safely", () => {
     const ssh = new SshTransport(
       { name: "gpu", kind: "ssh", sshHost: "gpu-box", defaultCwd: "/root", maxJobs: 4 },
       app.config,
@@ -188,9 +187,6 @@ describe("CodeModeSandbox & LocalTransport", () => {
     expect(argv[dashIdx + 3]).toBe("-c");
     expect(argv[dashIdx + 4]).toBe(["'echo ", "a b", " && ls $HOME'"].join("'\\''"));
 
-    expect(app.drive.resolveRemote("run1/out.txt")).toBe("gdrive:vps-bridge/run1/out.txt");
-    expect(() => app.drive.resolveRemote("gdrive:outside/secret.txt")).toThrow("disabled");
-    expect(() => app.drive.resolveRemote("../escape")).toThrow("Invalid");
   });
 
   test("t.exec resolves non-zero exit codes without throwing inside Promise.all, and t.grep includes filename on single file", async () => {
@@ -1181,7 +1177,7 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
     const freshDir = join(WORKSPACE, "subproject");
     // Rename local target to "us-agent" + add an SSH target "gpu-1" to verify zero hardcoding of "local"
     const customTargets = new Map([
-      ["us-agent", { name: "us-agent", kind: "local" as const, defaultCwd: WORKSPACE, maxJobs: 16, hasRclone: true }],
+      ["us-agent", { name: "us-agent", kind: "local" as const, defaultCwd: WORKSPACE, maxJobs: 16 }],
       ["gpu-1", { name: "gpu-1", kind: "ssh" as const, sshHost: "127.0.0.1", defaultCwd: "/root", maxJobs: 8 }],
     ]);
 

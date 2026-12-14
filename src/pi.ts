@@ -256,7 +256,7 @@ export interface PaseoDriver {
 }
 
 const FALLBACK_LOCAL_TARGET: TargetConfig = {
-  name: "local", kind: "local", defaultCwd: "/root/code", maxJobs: 16, hasRclone: true,
+  name: "local", kind: "local", defaultCwd: "/root/code", maxJobs: 16,
 };
 
 function expandHome(p: string): string {
