@@ -44,6 +44,24 @@ export interface JobSnapshot extends JobRecord {
   logTail?: string;
   logBytes?: number;
   deduplicated?: boolean;
+  matchedLine?: string;
+}
+
+export interface WaitJobsOptions {
+  mode?: "any" | "all";
+  timeoutSec?: number;
+  tailLines?: number;
+  untilPattern?: string;
+}
+
+export interface WaitJobsResult {
+  done: boolean;
+  waitExpired: boolean;
+  matched?: boolean;
+  matchedJobId?: string;
+  matchedLine?: string;
+  elapsedMs: number;
+  jobs: JobSnapshot[];
 }
 
 export interface SpawnJobOptions {
@@ -74,6 +92,126 @@ interface JobRow {
 
 const TERMINAL_STATES = new Set<JobStatus>(["succeeded", "failed", "cancelled"]);
 const MAX_WAIT_SEC = 20;
+const MAX_UNTIL_PATTERN_LEN = 512;
+const INITIAL_LOG_SCAN_BYTES = 65_536;
+const LOG_SCAN_CHUNK_BYTES = 65_536;
+const MAX_LOG_SCAN_CHUNKS_PER_TICK = 4;
+const MAX_TERMINAL_DRAIN_CHUNKS = 16;
+const MAX_PATTERN_LINE_CHARS = 4_096;
+const MAX_MATCHED_LINE_CHARS = 2_048;
+
+interface LogScanState {
+  cursor: number | null;
+  dropFirstPartialLine: boolean;
+  remainder: string;
+  matchedLine: string | null;
+}
+
+function isRepeatingQuantifierAt(pattern: string, pos: number): { isQuant: boolean; end: number } {
+  const ch = pattern[pos];
+  if (ch === "+" || ch === "*") {
+    return { isQuant: true, end: pattern[pos + 1] === "?" ? pos + 2 : pos + 1 };
+  }
+  if (ch === "{") {
+    const m = pattern.slice(pos).match(/^\{\d+(?:,(\d*))?\}\??/);
+    if (m) {
+      // {0} or {1} or {0,1} does not repeat; {2}, {1,}, {0,5}, etc. can repeat.
+      const body = m[0]!.slice(1, m[0]!.indexOf("}"));
+      const [minStr, maxStr] = body.split(",");
+      const min = Number.parseInt(minStr!, 10);
+      const repeats =
+        (maxStr === undefined && min > 1) ||
+        (maxStr !== undefined && (maxStr === "" || Number.parseInt(maxStr, 10) > 1));
+      return { isQuant: repeats, end: pos + m[0]!.length };
+    }
+  }
+  return { isQuant: false, end: pos };
+}
+
+/**
+ * Reject regex constructs prone to exponential host-thread backtracking (ReDoS):
+ * - backreferences (\1..\\9)
+ * - nested repeating quantifiers such as `(a+)+`, `([a-z]*){2,}`, `(a|aa)+`
+ */
+function assertSafeUntilPattern(pattern: string): void {
+  const groupStack: Array<{ hasRepeater: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const next = pattern[i + 1];
+      if (!inCharClass && next && next >= "1" && next <= "9") {
+        throw new Error('jobs.wait "untilPattern" does not allow backreferences');
+      }
+      i++;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      groupStack.push({ hasRepeater: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === "|") {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasAlternation = true;
+      }
+      continue;
+    }
+    if (ch === ")") {
+      const grp = groupStack.pop();
+      const q = isRepeatingQuantifierAt(pattern, i + 1);
+      if (grp && q.isQuant) {
+        if (grp.hasRepeater || grp.hasAlternation) {
+          throw new Error(
+            'jobs.wait "untilPattern" rejects nested quantifiers or repeated alternations (potential ReDoS); simplify the regex',
+          );
+        }
+      }
+      if (groupStack.length > 0 && (grp?.hasRepeater || q.isQuant)) {
+        groupStack[groupStack.length - 1]!.hasRepeater = true;
+      }
+      if (q.isQuant) i = q.end - 1;
+      continue;
+    }
+    const q = isRepeatingQuantifierAt(pattern, i);
+    if (q.isQuant) {
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1]!.hasRepeater = true;
+      }
+      i = q.end - 1;
+    }
+  }
+}
+
+function compileUntilPattern(pattern?: string): RegExp | null {
+  if (pattern === undefined) return null;
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    throw new Error('jobs.wait "untilPattern" must be a non-empty regex string');
+  }
+  if (pattern.length > MAX_UNTIL_PATTERN_LEN) {
+    throw new Error(`jobs.wait "untilPattern" exceeds max length (${MAX_UNTIL_PATTERN_LEN} chars)`);
+  }
+  assertSafeUntilPattern(pattern);
+  try {
+    return new RegExp(pattern);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid jobs.wait "untilPattern" regex: ${msg}`);
+  }
+}
+
+function capMatchedLine(line: string): string {
+  return line.length > MAX_MATCHED_LINE_CHARS
+    ? `${line.slice(0, MAX_MATCHED_LINE_CHARS)}...[truncated]`
+    : line;
+}
 
 function rowToRecord(r: JobRow): JobRecord {
   return {
@@ -374,32 +512,158 @@ export class JobSupervisor {
     };
   }
 
-  async wait(
-    ids: string[],
-    opts?: { mode?: "any" | "all"; timeoutSec?: number; tailLines?: number },
-  ): Promise<{ done: boolean; waitExpired: boolean; elapsedMs: number; jobs: JobSnapshot[] }> {
+  private async scanJobLogForPattern(
+    snap: JobSnapshot,
+    state: LogScanState,
+    regex: RegExp,
+    deadline: number,
+  ): Promise<string | null> {
+    if (state.matchedLine !== null) return state.matchedLine;
+    if (!snap.logPath || snap.reachability !== "ok") return null;
+    const isTerminal = TERMINAL_STATES.has(snap.status);
+    let targetBytes = snap.logBytes ?? 0;
+
+    if (state.cursor === null) {
+      if (targetBytes > INITIAL_LOG_SCAN_BYTES) {
+        state.cursor = targetBytes - INITIAL_LOG_SCAN_BYTES;
+        state.dropFirstPartialLine = true;
+      } else {
+        state.cursor = 0;
+      }
+    }
+    let cursor = state.cursor;
+
+    const testLine = (rawLine: string): string | null => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      const candidate =
+        line.length > MAX_PATTERN_LINE_CHARS ? line.slice(0, MAX_PATTERN_LINE_CHARS) : line;
+      if (regex.test(candidate)) {
+        state.matchedLine = capMatchedLine(line);
+        return state.matchedLine;
+      }
+      return null;
+    };
+
+    const transport = this.transports.get(snap.target);
+    const maxChunks = isTerminal ? MAX_TERMINAL_DRAIN_CHUNKS : MAX_LOG_SCAN_CHUNKS_PER_TICK;
+    for (let chunk = 0; chunk < maxChunks && cursor < targetBytes; chunk++) {
+      if (chunk > 0 && Date.now() >= deadline) break;
+      const slice = await transport
+        .readLogSlice(snap.logPath, { offset: cursor, limit: LOG_SCAN_CHUNK_BYTES })
+        .catch(() => null);
+      if (!slice) break;
+      targetBytes = Math.max(targetBytes, slice.totalBytes);
+      if (slice.text.length === 0) {
+        if (slice.nextOffset > cursor) {
+          cursor = slice.nextOffset;
+          state.cursor = cursor;
+          continue;
+        }
+        break;
+      }
+      cursor = Math.max(cursor, slice.nextOffset);
+      state.cursor = cursor;
+
+      let text = slice.text;
+      if (state.dropFirstPartialLine) {
+        const firstNl = text.indexOf("\n");
+        if (firstNl === -1) {
+          // Still inside the initial mid-line seek fragment; discard until first newline.
+          if (cursor >= targetBytes) break;
+          continue;
+        }
+        text = text.slice(firstNl + 1);
+        state.dropFirstPartialLine = false;
+      }
+
+      const combined = state.remainder + text;
+      const parts = combined.split("\n");
+      // Hold back the trailing unterminated segment until a newline arrives (or the process exits).
+      state.remainder = parts[parts.length - 1] ?? "";
+      if (state.remainder.length > MAX_PATTERN_LINE_CHARS) {
+        state.remainder = state.remainder.slice(-MAX_PATTERN_LINE_CHARS);
+      }
+
+      for (let i = 0; i < parts.length - 1; i++) {
+        const hit = testLine(parts[i]!);
+        if (hit !== null) return hit;
+      }
+      if (cursor >= targetBytes) break;
+    }
+
+    // Only match a non-newline-terminated trailing fragment once the job has exited and reached EOF.
+    if (isTerminal && cursor >= targetBytes && !state.dropFirstPartialLine && state.remainder.length > 0) {
+      const hit = testLine(state.remainder);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  async wait(ids: string[], opts?: WaitJobsOptions): Promise<WaitJobsResult> {
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new Error("jobs.wait requires a non-empty array of job IDs");
     }
     const mode = opts?.mode === "all" ? "all" : "any";
     const timeoutSec = Math.max(0, Math.min(MAX_WAIT_SEC, opts?.timeoutSec ?? 18));
     const tailLines = Math.max(1, Math.min(100, Math.floor(opts?.tailLines ?? 20)));
+    const regex = compileUntilPattern(opts?.untilPattern);
     const start = Date.now();
     const deadline = start + timeoutSec * 1000;
+    const scanStates: LogScanState[] = ids.map(() => ({
+      cursor: null,
+      dropFirstPartialLine: false,
+      remainder: "",
+      matchedLine: null,
+    }));
+
+    const buildResult = (
+      done: boolean,
+      waitExpired: boolean,
+      snaps: JobSnapshot[],
+    ): WaitJobsResult => {
+      const base: WaitJobsResult = {
+        done,
+        waitExpired,
+        elapsedMs: Date.now() - start,
+        jobs: snaps,
+      };
+      if (!regex) return base;
+      const firstMatch = snaps.find((s) => s.matchedLine !== undefined);
+      const matched =
+        mode === "all"
+          ? snaps.every((s) => s.matchedLine !== undefined)
+          : firstMatch !== undefined;
+      return {
+        ...base,
+        matched,
+        ...(matched && firstMatch
+          ? { matchedJobId: firstMatch.id, matchedLine: firstMatch.matchedLine }
+          : {}),
+      };
+    };
 
     let delayMs = 150;
     while (true) {
       const snaps = await Promise.all(ids.map((id) => this.reconcile(id, tailLines)));
-      const done =
-        mode === "all"
-          ? snaps.every((s) => TERMINAL_STATES.has(s.status))
-          : snaps.some((s) => TERMINAL_STATES.has(s.status));
+      if (regex) {
+        await Promise.all(
+          snaps.map(async (snap, idx) => {
+            const hit = await this.scanJobLogForPattern(snap, scanStates[idx]!, regex, deadline);
+            if (hit !== null) {
+              snap.matchedLine = hit;
+            }
+          }),
+        );
+      }
+      const isSatisfied = (s: JobSnapshot) =>
+        TERMINAL_STATES.has(s.status) || s.matchedLine !== undefined;
+      const done = mode === "all" ? snaps.every(isSatisfied) : snaps.some(isSatisfied);
       if (done) {
-        return { done: true, waitExpired: false, elapsedMs: Date.now() - start, jobs: snaps };
+        return buildResult(true, false, snaps);
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        return { done: false, waitExpired: true, elapsedMs: Date.now() - start, jobs: snaps };
+        return buildResult(false, true, snaps);
       }
       await Bun.sleep(Math.min(delayMs, remaining));
       delayMs = Math.min(800, Math.round(delayMs * 1.6));

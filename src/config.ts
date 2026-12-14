@@ -136,7 +136,6 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
   mkdirSync(join(dataDir, "jobs"), { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "outputs"), { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "staging"), { recursive: true, mode: 0o700 });
-  mkdirSync(join(dataDir, "pi", "workflows"), { recursive: true, mode: 0o700 });
 
   // Ensure SQLite temp tables and all spawned tools avoid /tmp.
   process.env.TMPDIR = tmpDir;

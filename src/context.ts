@@ -17,9 +17,17 @@ export interface AgentsFile {
   content: string;
 }
 
+export const VPS_MCP_HARNESS_NOTE =
+  'Runtime is "vps-mcp" (remote QuickJS Code Mode MCP), NOT the target host\'s local CLI harness. ' +
+  "Enforce all host/environment/repo constraints in these files (disk & no /tmp, heavy-build, loopback binding, testing, code hygiene), " +
+  "but ignore local-CLI-harness-only directives unavailable here (e.g. // @options: headers, local subagent/outputMode, /fold, /goal). " +
+  "Map them to vps-mcp primitives instead: filter/slice in JS, and use Promise.all or t.spawn() + vps.jobs.wait() for parallel/long work.";
+
 export interface AgentsResult {
   target: string;
   cwd: string;
+  runtime: "vps-mcp";
+  harnessNote: string;
   files: AgentsFile[];
 }
 
@@ -39,6 +47,55 @@ export interface SkillDocument {
 }
 
 const MAX_AGENTS_FILE_CHARS = 24_000;
+const IGNORE_TAG_RE = /<!--\s*vps-mcp:ignore-(start|end)\s*-->/gi;
+
+export function stripVpsMcpIgnoredBlocks(content: string): string {
+  const re = new RegExp(IGNORE_TAG_RE.source, "gi");
+  let depth = 0;
+  let blockStart = -1;
+  let lastEmit = 0;
+  let removedAny = false;
+  let out = "";
+
+  for (let match = re.exec(content); match !== null; match = re.exec(content)) {
+    const kind = match[1]!.toLowerCase();
+    if (kind === "start") {
+      if (depth === 0) {
+        blockStart = match.index;
+      }
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0) {
+        let prefix = content.slice(lastEmit, blockStart);
+        let nextPos = match.index + match[0].length;
+        // Consume one trailing newline after the closing tag so removed blocks do not leave extra blank lines.
+        if (content.startsWith("\r\n", nextPos)) {
+          nextPos += 2;
+        } else if (content[nextPos] === "\n") {
+          nextPos += 1;
+        }
+        // Avoid doubling blank lines at the splice boundary without altering unrelated code blocks.
+        if (out.endsWith("\n\n") || (out === "" && prefix.endsWith("\n\n"))) {
+          while (content.startsWith("\r\n", nextPos)) nextPos += 2;
+          while (content[nextPos] === "\n") nextPos += 1;
+        }
+        out += prefix;
+        lastEmit = nextPos;
+        blockStart = -1;
+        removedAny = true;
+      }
+    }
+  }
+
+  if (!removedAny) return content;
+  out += content.slice(lastEmit);
+  // If a block was stripped from the very start of the file, drop any leftover leading blank lines.
+  if (content.trimStart().startsWith("<!--")) {
+    out = out.replace(/^(?:\r?\n)+/, "");
+  }
+  return out.trimEnd();
+}
 
 function parseSkillFrontmatter(raw: string, fallbackName: string): { name: string; description: string } {
   const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -101,14 +158,20 @@ export class ContextResolver {
         const nl = chunk.indexOf("\n");
         if (nl === -1) continue;
         const filePath = chunk.slice(0, nl).trim();
-        let content = chunk.slice(nl + 1).trimEnd();
+        let content = stripVpsMcpIgnoredBlocks(chunk.slice(nl + 1).trimEnd());
         if (content.length > MAX_AGENTS_FILE_CHARS) {
           content = `${content.slice(0, MAX_AGENTS_FILE_CHARS)}\n...[truncated]`;
         }
         files.push({ path: filePath, content });
       }
     }
-    return { target: transport.config.name, cwd: resolvedCwd, files };
+    return {
+      target: transport.config.name,
+      cwd: resolvedCwd,
+      runtime: "vps-mcp",
+      harnessNote: VPS_MCP_HARNESS_NOTE,
+      files,
+    };
   }
 
   async listSkills(transport: TargetTransport, cwd?: string): Promise<SkillSummary[]> {

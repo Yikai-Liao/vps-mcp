@@ -296,6 +296,73 @@ function capText(s: string, maxBytes: number): string {
   return `${s.slice(0, half)}\n...[truncated ${s.length - maxBytes} chars]...\n${s.slice(-half)}`;
 }
 
+/**
+ * Return the largest prefix byte length of `buf` that does not end in an
+ * incomplete multi-byte UTF-8 sequence (1-3 trailing bytes). Returns `buf.length`
+ * if the buffer is empty, ends on a valid/ASCII boundary, or contains only an
+ * incomplete sequence (to guarantee forward progress).
+ */
+export function trimIncompleteUtf8End(buf: Uint8Array): number {
+  const len = buf.length;
+  if (len === 0) return 0;
+
+  let cont = 0;
+  let i = len - 1;
+  while (i >= 0 && cont < 3 && (buf[i]! & 0xc0) === 0x80) {
+    cont++;
+    i--;
+  }
+  if (i < 0) return len;
+
+  const lead = buf[i]!;
+  let expected = 1;
+  if (lead < 0x80) {
+    expected = 1;
+  } else if ((lead & 0xe0) === 0xc0) {
+    expected = 2;
+  } else if ((lead & 0xf0) === 0xe0) {
+    expected = 3;
+  } else if ((lead & 0xf8) === 0xf0) {
+    expected = 4;
+  } else {
+    // Invalid leading byte; do not stall cursor.
+    return len;
+  }
+
+  const have = len - i;
+  if (have < expected && i > 0) {
+    return i;
+  }
+  return len;
+}
+
+/**
+ * Parse raw bytes returned by the remote log-slice probe (`BYTES=N\n<marker>\n<raw slice>`),
+ * measuring exact raw byte lengths before UTF-8 decoding and trimming incomplete trailing UTF-8
+ * sequences when not at EOF so `nextOffset` never drifts or skips unread bytes.
+ */
+export function parseRemoteLogSliceBytes(
+  raw: Uint8Array,
+  marker: string,
+  offset: number,
+): { text: string; totalBytes: number; nextOffset: number } {
+  const buf = Buffer.from(raw);
+  const markerBytes = Buffer.from(`${marker}\n`, "utf8");
+  const idx = buf.indexOf(markerBytes);
+  const head = (idx === -1 ? buf : buf.subarray(0, idx)).toString("utf8");
+  const dataBytes = idx === -1 ? Buffer.alloc(0) : buf.subarray(idx + markerBytes.length);
+  const reportedBytes = Number.parseInt(head.match(/^BYTES=(\d+)/m)?.[1] ?? "0", 10);
+  const clampedOffset = Math.min(reportedBytes, offset);
+  const totalBytes = Math.max(reportedBytes, clampedOffset + dataBytes.byteLength);
+  const atEof = clampedOffset + dataBytes.byteLength >= totalBytes;
+  const validLen = atEof ? dataBytes.byteLength : trimIncompleteUtf8End(dataBytes);
+  return {
+    text: dataBytes.subarray(0, validLen).toString("utf8"),
+    totalBytes,
+    nextOffset: clampedOffset + validLen,
+  };
+}
+
 function readLocalRange(filePath: string, startByte: number, length: number): { buf: Buffer; totalBytes: number } {
   const st = statSync(filePath);
   const totalBytes = st.size;
@@ -364,18 +431,19 @@ async function runProcess(
     setTimeout(() => killGroup("SIGKILL"), 800).unref?.();
   }, opts.timeoutMs);
 
-  const [stdoutRaw, stderrRaw, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
+  const [stdoutBuf, stderrRaw, exitCode] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer().then((ab) => new Uint8Array(ab)),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
   clearTimeout(timer);
 
   const maxBytes = opts.maxOutputBytes ?? MAX_EXEC_OUTPUT_BYTES;
-  if (opts.failOnTruncate && Buffer.byteLength(stdoutRaw, "utf8") > maxBytes) {
+  if (opts.failOnTruncate && stdoutBuf.byteLength > maxBytes) {
     throw new Error(`Output exceeded hard size limit of ${maxBytes} bytes`);
   }
 
+  const stdoutRaw = Buffer.from(stdoutBuf).toString("utf8");
   return {
     exitCode,
     stdout: capText(stdoutRaw, maxBytes),
@@ -383,6 +451,41 @@ async function runProcess(
     timedOut,
     durationMs: Date.now() - start,
   };
+}
+
+async function runProcessBytes(
+  argv: string[],
+  opts: { timeoutMs: number; env: Record<string, string> },
+): Promise<{ exitCode: number; stdout: Uint8Array; stderr: string; timedOut: boolean }> {
+  const proc = Bun.spawn(["setsid", "--", ...argv], {
+    env: opts.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const killGroup = (sig: NodeJS.Signals) => {
+    try {
+      process.kill(-proc.pid, sig);
+    } catch {
+      try {
+        proc.kill(sig);
+      } catch {}
+    }
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killGroup("SIGTERM");
+    setTimeout(() => killGroup("SIGKILL"), 800).unref?.();
+  }, opts.timeoutMs);
+
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer().then((ab) => new Uint8Array(ab)),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  return { exitCode, stdout, stderr, timedOut };
 }
 
 class PathMutationQueue {
@@ -552,7 +655,7 @@ export class LocalTransport implements TargetTransport {
     const targetPath = resolveTargetPath(this.config, path ?? ".", opts?.cwd);
     const maxLines = Math.max(1, Math.min(500, Math.floor(opts?.maxLines ?? 120)));
     const res = await this.exec(
-      `rg -n --no-heading --color never -- ${shellQuote(pattern)} ${shellQuote(targetPath)} | head -n ${maxLines}`,
+      `rg -nH --no-heading --color never -- ${shellQuote(pattern)} ${shellQuote(targetPath)} | head -n ${maxLines}`,
       { cwd: opts?.cwd, timeoutSec: 12 },
     );
     return res.stdout.trim();
@@ -646,10 +749,13 @@ export class LocalTransport implements TargetTransport {
     const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
     const limit = Math.max(256, Math.min(65_536, Math.floor(opts?.limit ?? 16_384)));
     const { buf, totalBytes } = readLocalRange(logPath, offset, limit);
+    const clampedOffset = Math.min(totalBytes, offset);
+    const atEof = clampedOffset + buf.byteLength >= totalBytes;
+    const validLen = atEof ? buf.byteLength : trimIncompleteUtf8End(buf);
     return {
-      text: buf.toString("utf8"),
+      text: buf.subarray(0, validLen).toString("utf8"),
       totalBytes,
-      nextOffset: Math.min(totalBytes, offset) + buf.byteLength,
+      nextOffset: clampedOffset + validLen,
     };
   }
 
@@ -927,7 +1033,7 @@ export class SshTransport implements TargetTransport {
     const targetPath = resolveTargetPath(this.config, path ?? ".", opts?.cwd);
     const maxLines = Math.max(1, Math.min(500, Math.floor(opts?.maxLines ?? 120)));
     const pExpr = shellPathExpr(targetPath);
-    const cmd = `p=${pExpr}; if command -v rg >/dev/null 2>&1; then rg -n --no-heading --color never -- ${shellQuote(pattern)} "$p"; else grep -rn -- ${shellQuote(pattern)} "$p"; fi | head -n ${maxLines}`;
+    const cmd = `p=${pExpr}; if command -v rg >/dev/null 2>&1; then rg -nH --no-heading --color never -- ${shellQuote(pattern)} "$p"; else grep -rnH -- ${shellQuote(pattern)} "$p"; fi | head -n ${maxLines}`;
     const res = await this.runRemote(cmd, { timeoutMs: 12_000 });
     return res.stdout.trim();
   }
@@ -1042,20 +1148,14 @@ export class SshTransport implements TargetTransport {
       `printf '%s\n' ${shellQuote(marker)}`,
       `tail -c +${offset + 1} -- ${shellQuote(logPath)} | head -c ${limit}`,
     ].join("; ");
-    const res = await this.runRemote(script, { timeoutMs: 12_000 });
+    const res = await runProcessBytes(this.buildRemoteArgv(script), {
+      timeoutMs: 12_000,
+      env: this.localEnv(),
+    });
     if (res.exitCode !== 0) {
       throw new Error(`Read remote log failed on ${this.config.name}: ${res.stderr.trim()}`);
     }
-    const idx = res.stdout.indexOf(`${marker}\n`);
-    const head = idx === -1 ? res.stdout : res.stdout.slice(0, idx);
-    const data = idx === -1 ? "" : res.stdout.slice(idx + marker.length + 1);
-    const totalBytes = Number.parseInt(head.match(/^BYTES=(\d+)/m)?.[1] ?? "0", 10);
-    const clampedOffset = Math.min(totalBytes, offset);
-    return {
-      text: data,
-      totalBytes,
-      nextOffset: Math.min(totalBytes, clampedOffset + limit),
-    };
+    return parseRemoteLogSliceBytes(res.stdout, marker, offset);
   }
 
   async killDetached(pid: number): Promise<void> {

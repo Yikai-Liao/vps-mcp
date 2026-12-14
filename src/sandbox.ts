@@ -16,7 +16,7 @@ import {
   type PiSupervisor,
   type PiTimelineCursor,
   type PiWaitOptions,
-  type PiWorkflowOptions,
+  requirePiAgentId,
 } from "./pi.ts";
 import { type ImageMimeType, type TextEdit, type TransportRegistry } from "./transport.ts";
 
@@ -28,7 +28,7 @@ import { type ImageMimeType, type TextEdit, type TransportRegistry } from "./tra
  * - Host bridge hooks are captured inside the bootstrap closure and deleted from globalThis
  *   before user code executes.
  * - Both guest facade and host dispatcher enforce readOnly restrictions.
- * - Per-script caps bound total (64) and in-flight (16) host calls; all deferred handles are disposed.
+ * - Per-script caps bound total (96) and in-flight (24) host calls; all deferred handles are disposed.
  */
 
 export interface SandboxDeps {
@@ -82,7 +82,6 @@ const READ_ONLY_OPS = new Set([
   "pi.status",
   "pi.wait",
   "pi.subagent",
-  "pi.workflowStep",
 ]);
 
 let compiledWasmPromise: Promise<WebAssembly.Module> | null = null;
@@ -103,13 +102,13 @@ async function getQuickJsModule(): Promise<WebAssembly.Module> {
 function buildGuestBootstrap(readOnly: boolean): string {
   const jobsExpr = readOnly
     ? "__jobsBase"
-    : "{ ...__jobsBase, spawn: (target, cmd, opts) => __call(\"jobs.spawn\", { target, cmd, ...(opts || {}) }), cancel: (id, opts) => __call(\"jobs.cancel\", { id, ...(opts || {}) }) }";
+    : '{ ...__jobsBase, spawn: (target, cmd, opts) => __call("jobs.spawn", { target, cmd, ...(opts || {}) }), cancel: (id, opts) => __call("jobs.cancel", { id, ...(opts || {}) }) }';
   const driveExpr = readOnly
     ? "__driveBase"
-    : "{ ...__driveBase, push: (target, localPath, remotePath) => __call(\"drive.push\", { target, localPath, remotePath }), pull: (target, remotePath, localPath) => __call(\"drive.pull\", { target, remotePath, localPath }), publishManifest: (runId, payload) => __call(\"drive.publishManifest\", { runId, payload }) }";
+    : '{ ...__driveBase, push: (target, localPath, remotePath) => __call("drive.push", { target, localPath, remotePath }), pull: (target, remotePath, localPath) => __call("drive.pull", { target, remotePath, localPath }), publishManifest: (runId, payload) => __call("drive.publishManifest", { runId, payload }) }';
   const piExpr = readOnly
     ? "__piBase"
-    : "{ ...__piBase, spawn: (opts) => __call(\"pi.spawn\", typeof opts === \"string\" ? { prompt: opts } : (opts || {})), send: (id, prompt, opts) => __call(\"pi.send\", { ...(opts || {}), id, prompt }), steer: (id, prompt, opts) => __call(\"pi.steer\", { ...(opts || {}), id, prompt }), followUp: (id, prompts, opts) => __call(\"pi.followUp\", { ...(opts || {}), id, prompts }), interrupt: (id, prompt, opts) => __call(\"pi.interrupt\", { ...(opts || {}), id, prompt }), configure: (id, patch) => __call(\"pi.configure\", { id, patch: patch || {} }), permit: (id, opts) => __call(\"pi.permit\", { ...(opts || {}), id }), workflow: (opts) => __call(\"pi.workflow\", typeof opts === \"string\" ? { script: opts } : (opts || {})), stop: (id, opts) => __call(\"pi.stop\", { ...(opts || {}), id }) }";
+    : '{ ...__piBase, spawn: (opts) => __call("pi.spawn", typeof opts === "string" ? { prompt: opts } : (opts || {})), send: (id, prompt, opts) => __call("pi.send", { ...(opts || {}), id, prompt }), steer: (id, prompt, opts) => __call("pi.steer", { ...(opts || {}), id, prompt }), followUp: (id, prompt, opts) => __call("pi.followUp", { ...(opts || {}), id, prompt }), configure: (id, patch) => __call("pi.configure", { id, patch: patch || {} }), permit: (id, opts) => __call("pi.permit", { ...(opts || {}), id }), stop: (id, opts) => __call("pi.stop", { ...(opts || {}), id }) }';
 
   return [
     "const __hc = globalThis.__hostCall;",
@@ -118,55 +117,56 @@ function buildGuestBootstrap(readOnly: boolean): string {
     "delete globalThis.__hostCall; delete globalThis.__hostLog; delete globalThis.__hostDone;",
     "const __call = (op, args) => __hc(op, JSON.stringify(args === undefined ? {} : args)).then((raw) => JSON.parse(raw));",
     "const console = Object.freeze({",
-    "  log: (...a) => __hl(a.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \")),",
-    "  warn: (...a) => __hl(\"[warn] \" + a.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \")),",
-    "  error: (...a) => __hl(\"[error] \" + a.map((x) => (typeof x === \"string\" ? x : JSON.stringify(x))).join(\" \")),",
+    '  log: (...a) => __hl(a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),',
+    '  warn: (...a) => __hl("[warn] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),',
+    '  error: (...a) => __hl("[error] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),',
     "});",
     "const __makeTarget = (name) => {",
     "  const base = {",
     "    name,",
-    "    read: (path, opts) => __call(\"target.read\", { target: name, path, ...(opts || {}) }),",
-    "    image: (path, opts) => __call(\"target.image\", { target: name, path, ...(opts || {}) }),",
-    "    grep: (pattern, path, opts) => __call(\"target.grep\", { target: name, pattern, path, ...(opts || {}) }),",
-    "    find: (glob, path, opts) => __call(\"target.find\", { target: name, glob, path, ...(opts || {}) }),",
-    "    agents: (cwd) => __call(\"target.agents\", { target: name, cwd }),",
-    "    skills: (cwd) => __call(\"target.skills\", { target: name, cwd }),",
-    "    skill: (skillName, relPath, cwd) => __call(\"target.skill\", { target: name, name: skillName, relPath, cwd }),",
+    '    read: (path, opts) => __call("target.read", { target: name, path, ...(opts || {}) }),',
+    '    image: (path, opts) => __call("target.image", { target: name, path, ...(opts || {}) }),',
+    '    grep: (pattern, path, opts) => __call("target.grep", { target: name, pattern, path, ...(opts || {}) }),',
+    '    find: (glob, path, opts) => __call("target.find", { target: name, glob, path, ...(opts || {}) }),',
+    '    agents: (cwd) => __call("target.agents", { target: name, cwd }),',
+    '    skills: (cwd) => __call("target.skills", { target: name, cwd }),',
+    '    skill: (skillName, relPath, cwd) => __call("target.skill", { target: name, name: skillName, relPath, cwd }),',
     "  };",
-    readOnly ? "  return Object.freeze(base);" : [
-      "  return Object.freeze({",
-      "    ...base,",
-      "    write: (path, content, opts) => __call(\"target.write\", { target: name, path, content, ...(opts || {}) }),",
-      "    edit: (path, edits, opts) => __call(\"target.edit\", { target: name, path, edits, ...(opts || {}) }),",
-      "    exec: (cmd, opts) => __call(\"target.exec\", { target: name, cmd, ...(opts || {}) }),",
-      "    spawn: (cmd, opts) => __call(\"jobs.spawn\", { target: name, cmd, ...(opts || {}) }),",
-      "    worktree: Object.freeze({",
-      "      ensure: (repo, lane, baseRef) => __call(\"worktree.ensure\", { target: name, repo, lane, baseRef }),",
-      "      remove: (repo, lane) => __call(\"worktree.remove\", { target: name, repo, lane }),",
-      "    }),",
-      "  });",
-    ].join("\n"),
+    readOnly
+      ? "  return Object.freeze(base);"
+      : [
+          "  return Object.freeze({",
+          "    ...base,",
+          '    write: (path, content, opts) => __call("target.write", { target: name, path, content, ...(opts || {}) }),',
+          '    edit: (path, edits, opts) => __call("target.edit", { target: name, path, edits, ...(opts || {}) }),',
+          '    exec: (cmd, opts) => __call("target.exec", { target: name, cmd, ...(opts || {}) }),',
+          '    spawn: (cmd, opts) => __call("jobs.spawn", { target: name, cmd, ...(opts || {}) }),',
+          "    worktree: Object.freeze({",
+          '      ensure: (repo, lane, baseRef) => __call("worktree.ensure", { target: name, repo, lane, baseRef }),',
+          '      remove: (repo, lane) => __call("worktree.remove", { target: name, repo, lane }),',
+          "    }),",
+          "  });",
+        ].join("\n"),
     "};",
     "const __jobsBase = {",
-    "  list: (opts) => __call(\"jobs.list\", opts || {}),",
-    "  wait: (ids, opts) => __call(\"jobs.wait\", { ids, ...(opts || {}) }),",
-    "  logs: (id, opts) => __call(\"jobs.logs\", { id, ...(opts || {}) }),",
+    '  list: (opts) => __call("jobs.list", opts || {}),',
+    '  wait: (ids, opts) => __call("jobs.wait", { ids, ...(opts || {}) }),',
+    '  logs: (id, opts) => __call("jobs.logs", { id, ...(opts || {}) }),',
     "};",
     "const __driveBase = {",
-    "  ls: (remotePath) => __call(\"drive.ls\", { remotePath }),",
-    "  readText: (remotePath, opts) => __call(\"drive.readText\", { remotePath, ...(opts || {}) }),",
+    '  ls: (remotePath) => __call("drive.ls", { remotePath }),',
+    '  readText: (remotePath, opts) => __call("drive.readText", { remotePath, ...(opts || {}) }),',
     "};",
     "const __piBase = {",
-    "  models: (opts) => __call(\"pi.models\", opts || {}),",
-    "  list: (opts) => __call(\"pi.list\", opts || {}),",
-    "  status: (id, opts) => __call(\"pi.status\", { ...(opts || {}), id }),",
-    "  wait: (ids, opts) => __call(\"pi.wait\", { ...(opts || {}), ids }),",
-    "  subagent: (id, subagentId, opts) => __call(\"pi.subagent\", { ...(opts || {}), id, subagentId }),",
-    "  workflowStep: (runId, stepKey, opts) => __call(\"pi.workflowStep\", { ...(opts || {}), runId, stepKey }),",
+    '  models: (opts) => __call("pi.models", opts || {}),',
+    '  list: (opts) => __call("pi.list", opts || {}),',
+    '  status: (id, opts) => __call("pi.status", { ...(opts || {}), id }),',
+    '  wait: (ids, opts) => __call("pi.wait", { ...(opts || {}), ids }),',
+    '  subagent: (id, subagentId, opts) => __call("pi.subagent", { ...(opts || {}), id, subagentId }),',
     "};",
     "const vps = Object.freeze({",
-    "  targets: () => __call(\"targets.list\", {}),",
-    "  target: (name = \"local\") => __makeTarget(String(name)),",
+    '  targets: () => __call("targets.list", {}),',
+    '  target: (name = "local") => __makeTarget(String(name)),',
     `  jobs: Object.freeze(${jobsExpr}),`,
     `  drive: Object.freeze(${driveExpr}),`,
     `  pi: Object.freeze(${piExpr}),`,
@@ -318,12 +318,17 @@ export class CodeModeSandbox {
           limit: typeof args.limit === "number" ? args.limit : undefined,
         });
 
-      case "jobs.wait":
+      case "jobs.wait": {
+        if (args.untilPattern !== undefined && typeof args.untilPattern !== "string") {
+          throw new Error('jobs.wait "untilPattern" must be a non-empty regex string (not a RegExp object)');
+        }
         return this.deps.jobs.wait(Array.isArray(args.ids) ? args.ids.map(String) : [], {
           mode: args.mode === "all" ? "all" : "any",
           timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : undefined,
           tailLines: typeof args.tailLines === "number" ? args.tailLines : undefined,
+          untilPattern: args.untilPattern,
         });
+      }
 
       case "jobs.logs":
         return this.deps.jobs.logs(String(args.id ?? ""), {
@@ -369,13 +374,15 @@ export class CodeModeSandbox {
       case "pi.models":
         return this.deps.pi.models({
           cwd: typeof args.cwd === "string" ? args.cwd : undefined,
-          refresh: Boolean(args.refresh),
+          target: typeof args.target === "string" ? args.target : undefined,
+          refresh: readOnly ? false : Boolean(args.refresh),
         });
 
       case "pi.list":
         return this.deps.pi.list({
           status: typeof args.status === "string" ? args.status : undefined,
           cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+          target: typeof args.target === "string" ? args.target : undefined,
           workspaceId: typeof args.workspaceId === "string" ? args.workspaceId : undefined,
           includeArchived: Boolean(args.includeArchived),
           allProviders: Boolean(args.allProviders),
@@ -383,82 +390,76 @@ export class CodeModeSandbox {
         });
 
       case "pi.status":
-        return this.deps.pi.status(String(args.id ?? ""), {
+        return this.deps.pi.status(requirePiAgentId(args.id), {
           tail: typeof args.tail === "number" ? args.tail : undefined,
           cursor: args.cursor as PiStatusOptions["cursor"],
           includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
-          includeWorkflows: typeof args.includeWorkflows === "boolean" ? args.includeWorkflows : undefined,
+          readOnly,
         });
 
-      case "pi.wait":
-        return this.deps.pi.wait(
-          Array.isArray(args.ids) ? args.ids.map(String) : String(args.ids ?? ""),
-          {
-            mode: args.mode === "all" ? "all" : "any",
-            timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : undefined,
-            tail: typeof args.tail === "number" ? args.tail : undefined,
-            includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
-            includeWorkflows: typeof args.includeWorkflows === "boolean" ? args.includeWorkflows : undefined,
-          } satisfies PiWaitOptions,
-        );
+      case "pi.wait": {
+        const ids = Array.isArray(args.ids)
+          ? args.ids.map((x, idx) => requirePiAgentId(x, `ids[${idx}]`))
+          : args.ids === undefined || args.ids === null
+            ? []
+            : requirePiAgentId(args.ids, "ids");
+        return this.deps.pi.wait(ids, {
+          mode: args.mode === "all" ? "all" : "any",
+          timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : undefined,
+          tail: typeof args.tail === "number" ? args.tail : undefined,
+          includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
+          readOnly,
+        } satisfies PiWaitOptions & { readOnly: boolean });
+      }
 
       case "pi.subagent":
-        return this.deps.pi.subagent(String(args.id ?? ""), String(args.subagentId ?? ""), {
-          tail: typeof args.tail === "number" ? args.tail : undefined,
-          cursor: args.cursor as PiTimelineCursor | undefined,
-        });
-
-      case "pi.workflowStep":
-        return this.deps.pi.workflowStep(String(args.runId ?? ""), String(args.stepKey ?? ""), {
-          asyncDir: typeof args.asyncDir === "string" ? args.asyncDir : undefined,
-          maxEntries: typeof args.maxEntries === "number" ? args.maxEntries : undefined,
-        });
+        return this.deps.pi.subagent(
+          requirePiAgentId(args.id),
+          typeof args.subagentId === "string" ? args.subagentId : "",
+          {
+            tail: typeof args.tail === "number" ? args.tail : undefined,
+            cursor: args.cursor as PiTimelineCursor | undefined,
+          },
+        );
 
       case "pi.spawn":
         return this.deps.pi.spawn(args as unknown as PiSpawnOptions);
 
       case "pi.send":
         return this.deps.pi.send(
-          String(args.id ?? ""),
-          String(args.prompt ?? ""),
+          requirePiAgentId(args.id),
+          typeof args.prompt === "string" ? args.prompt : "",
           args as unknown as PiSendOptions,
         );
 
       case "pi.steer":
         return this.deps.pi.steer(
-          String(args.id ?? ""),
-          String(args.prompt ?? ""),
+          requirePiAgentId(args.id),
+          typeof args.prompt === "string" ? args.prompt : "",
           args as unknown as Omit<PiSendOptions, "behavior">,
         );
 
       case "pi.followUp":
+        if (Array.isArray(args.prompt)) {
+          throw new Error("followUp expects a single prompt string (use sequential send/followUp calls for multiple turns)");
+        }
         return this.deps.pi.followUp(
-          String(args.id ?? ""),
-          Array.isArray(args.prompts) ? args.prompts.map(String) : String(args.prompts ?? ""),
-          args as unknown as Omit<PiSendOptions, "behavior">,
-        );
-
-      case "pi.interrupt":
-        return this.deps.pi.interrupt(
-          String(args.id ?? ""),
-          typeof args.prompt === "string" ? args.prompt : undefined,
+          requirePiAgentId(args.id),
+          typeof args.prompt === "string" ? args.prompt : "",
           args as unknown as Omit<PiSendOptions, "behavior">,
         );
 
       case "pi.configure":
         return this.deps.pi.configure(
-          String(args.id ?? ""),
-          (args.patch && typeof args.patch === "object" ? args.patch : {}) as PiConfigurePatch,
+          requirePiAgentId(args.id),
+          (args.patch && typeof args.patch === "object" && !Array.isArray(args.patch) ? args.patch : null) as unknown as PiConfigurePatch,
         );
 
       case "pi.permit":
-        return this.deps.pi.permit(String(args.id ?? ""), args as unknown as PiPermitOptions);
-
-      case "pi.workflow":
-        return this.deps.pi.workflow(args as unknown as PiWorkflowOptions);
+        return this.deps.pi.permit(requirePiAgentId(args.id), args as unknown as PiPermitOptions);
 
       case "pi.stop":
-        return this.deps.pi.stop(String(args.id ?? ""), {
+        return this.deps.pi.stop(requirePiAgentId(args.id), {
           archive: Boolean(args.archive),
           delete: Boolean(args.delete),
         });
@@ -508,7 +509,7 @@ export class CodeModeSandbox {
     };
 
     const timer = setTimeout(() => {
-      finish(false, `Script timed out after ${timeoutMs}ms (use vps.target(name).spawn(...) for long-running work)`);
+      finish(false, `Script timed out after ${timeoutMs}ms (use vps.target(name).spawn(...) or vps.pi.spawn(...) for long-running work)`);
     }, timeoutMs + 50);
 
     const releaseDeferred = (d: Deferred) => {
@@ -549,7 +550,6 @@ export class CodeModeSandbox {
           e.dispose();
           const out = deferred.handle;
           pendingDeferreds.delete(deferred);
-          // Caller (handleHostCall) dups the returned handle; dispose our owned ref next tick.
           queueMicrotask(() => {
             if (!disposed) {
               try { out.dispose(); } catch {}
@@ -629,7 +629,7 @@ export class CodeModeSandbox {
         "  })().then(",
         "    (v) => {",
         "      let encoded;",
-        "      try { encoded = typeof v === \"string\" ? v : JSON.stringify(v === undefined ? null : v, null, 2); }",
+        '      try { encoded = typeof v === "string" ? v : JSON.stringify(v === undefined ? null : v, null, 2); }',
         "      catch (e) { encoded = String(v); }",
         "      __hd(true, encoded);",
         "    },",
