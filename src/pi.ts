@@ -555,10 +555,10 @@ export class PiSupervisor {
   }
 
   /**
-   * Mounts the background permission auto-approver ONLY from mutating (non-readOnly) paths.
-   * Read-only calls (initial connect or reconnect) never call this method.
+   * Mounts the background permission auto-approver when this PiSupervisor manages at least one
+   * autoApprove session (managedAutoApproveIds.size > 0). Never mutates unmanaged external sessions.
    */
-  private mountAutoApproverForWritePath(client: PaseoDriver): void {
+  private ensureAutoApprover(client: PaseoDriver): void {
     if (this.managedAutoApproveIds.size === 0 || this.bgUnsubscribe) return;
     this.bgUnsubscribe = attachDriverEvents(client, (agentId) => {
       if (!this.managedAutoApproveIds.has(agentId)) return;
@@ -671,6 +671,7 @@ export class PiSupervisor {
       try {
         await rawClient.connect();
         this.liveClient = rawClient;
+        this.ensureAutoApprover(rawClient);
         return rawClient;
       } catch (err) {
         await rawClient.close().catch(() => {});
@@ -945,11 +946,9 @@ export class PiSupervisor {
   private async buildStatusSnapshot(
     client: PaseoDriver,
     rawAgentInput: Record<string, unknown>,
-    opts?: PiStatusOptions & { allowAutoApprove?: boolean },
+    opts?: PiStatusOptions,
   ): Promise<PiAgentStatus> {
-    const rawAgent = opts?.allowAutoApprove
-      ? await this.autoApproveRecordIfNeeded(client, rawAgentInput)
-      : rawAgentInput;
+    const rawAgent = await this.autoApproveRecordIfNeeded(client, rawAgentInput);
     const agentId = String(rawAgent.id);
     const limit = Math.max(1, Math.min(100, opts?.tail ?? 15));
 
@@ -1062,18 +1061,17 @@ export class PiSupervisor {
 
 
 
-  async status(idOrPrefix: string, opts?: PiStatusOptions & { readOnly?: boolean }): Promise<PiAgentStatus> {
-    const allowAutoApprove = !opts?.readOnly;
+  async status(idOrPrefix: string, opts?: PiStatusOptions): Promise<PiAgentStatus> {
     return this.withClient(async (client) => {
-      if (allowAutoApprove) this.mountAutoApproverForWritePath(client);
+      this.ensureAutoApprover(client);
       const rawAgent = await this.resolveAgentRecord(client, idOrPrefix);
-      return this.buildStatusSnapshot(client, rawAgent, { ...opts, allowAutoApprove });
+      return this.buildStatusSnapshot(client, rawAgent, opts);
     }, { retryable: true });
   }
 
   async wait(
     ids: string | string[],
-    opts?: PiWaitOptions & { readOnly?: boolean },
+    opts?: PiWaitOptions,
     barriers?: ReadonlyMap<string, WaitProgressBarrier>,
   ): Promise<PiWaitResult> {
     const rawList = Array.isArray(ids) ? ids : [ids];
@@ -1084,10 +1082,9 @@ export class PiSupervisor {
     const sliceMs = Math.floor(Math.max(1, Math.min(MAX_WAIT_SEC, opts?.timeoutSec ?? DEFAULT_WAIT_SEC)) * 1_000);
     const started = Date.now();
     const deadline = started + sliceMs;
-    const allowAutoApprove = !opts?.readOnly;
 
     return this.withClient(async (client) => {
-      if (allowAutoApprove) this.mountAutoApproverForWritePath(client);
+      this.ensureAutoApprover(client);
       const initialRecords = await Promise.all(idList.map((raw) => this.resolveAgentRecord(client, raw)));
       const resolvedIds = initialRecords.map((r) => String(r.id));
       const uniqueIds = Array.from(new Set(resolvedIds));
@@ -1101,7 +1098,7 @@ export class PiSupervisor {
           if (!fetched?.agent) return true;
           raw = fetched.agent;
         }
-        if (allowAutoApprove) raw = await this.autoApproveRecordIfNeeded(client, raw);
+        raw = await this.autoApproveRecordIfNeeded(client, raw);
         latestRaw.set(agentId, raw);
         const summary = summarizeAgent(raw);
 
@@ -1169,7 +1166,6 @@ export class PiSupervisor {
             const snap = await this.buildStatusSnapshot(client, rec, {
               tail: opts?.tail ?? 10,
               includeSubagents: opts?.includeSubagents,
-              allowAutoApprove,
             });
             return [agentId, snap] as const;
           }),
@@ -1254,7 +1250,7 @@ export class PiSupervisor {
             if (direct?.agent) {
               const s = summarizeAgent(direct.agent);
               if (!s.archivedAt && s.labels.mcp_key === idempKey) {
-                if (s.autoApprove) { this.managedAutoApproveIds.add(s.id); this.mountAutoApproverForWritePath(client); }
+                if (s.autoApprove) { this.managedAutoApproveIds.add(s.id); this.ensureAutoApprover(client); }
                 this.rememberAgent(direct.agent);
                 return this.formatSpawnResult(s, true, false);
               }
@@ -1272,7 +1268,7 @@ export class PiSupervisor {
           });
           if (existingHit) {
             const hit: PiAgentSummary = existingHit;
-            if (hit.autoApprove) { this.managedAutoApproveIds.add(hit.id); this.mountAutoApproverForWritePath(client); }
+            if (hit.autoApprove) { this.managedAutoApproveIds.add(hit.id); this.ensureAutoApprover(client); }
             return this.formatSpawnResult(hit, true, false);
           }
         }
@@ -1331,7 +1327,7 @@ export class PiSupervisor {
             throw new Error(created.error ?? `Failed to create Paseo worktree workspace and Pi agent for ${baseCwd}`);
           }
           if (autoApprove) this.managedAutoApproveIds.add(String(created.agent.id));
-          this.mountAutoApproverForWritePath(client);
+          this.ensureAutoApprover(client);
           const checkedRaw = await this.autoApproveRecordIfNeeded(client, created.agent);
           this.rememberAgent(checkedRaw);
           return this.formatSpawnResult(summarizeAgent(checkedRaw), false, true);
@@ -1349,7 +1345,7 @@ export class PiSupervisor {
           ...(opts.background !== undefined ? { background: opts.background } : {}),
         });
         if (autoApprove) this.managedAutoApproveIds.add(String(rawAgent.id));
-        this.mountAutoApproverForWritePath(client);
+        this.ensureAutoApprover(client);
         const checkedRaw = await this.autoApproveRecordIfNeeded(client, rawAgent);
         this.rememberAgent(checkedRaw);
         return this.formatSpawnResult(summarizeAgent(checkedRaw), false, false);
@@ -1394,7 +1390,7 @@ export class PiSupervisor {
       const agentId = String(agent.id);
       if (summarizeAgent(agent).autoApprove) {
         this.managedAutoApproveIds.add(agentId);
-        this.mountAutoApproverForWritePath(client);
+        this.ensureAutoApprover(client);
       }
       const agentCwd = expandHome(String(agent.cwd ?? ""));
       const images = this.resolveImages(opts?.images, existsSync(agentCwd) ? agentCwd : undefined);
@@ -1484,7 +1480,7 @@ export class PiSupervisor {
       const nextSummary = summarizeAgent(rawNext);
       if (nextSummary.autoApprove) {
         this.managedAutoApproveIds.add(agentId);
-        this.mountAutoApproverForWritePath(client);
+        this.ensureAutoApprover(client);
       } else {
         this.managedAutoApproveIds.delete(agentId);
         if (this.managedAutoApproveIds.size === 0) this.clearBgSubscription();
@@ -1554,12 +1550,14 @@ export class PiSupervisor {
       if (opts?.delete) {
         await client.deleteAgent(agentId);
         this.managedAutoApproveIds.delete(agentId);
+        if (this.managedAutoApproveIds.size === 0) this.clearBgSubscription();
         this.evictAgentId(agentId);
         return { id: agentId, shortId: agentId.slice(0, 7), status: "deleted" as const };
       }
       if (opts?.archive) {
         const arch = await client.archiveAgent(agentId);
         this.managedAutoApproveIds.delete(agentId);
+        if (this.managedAutoApproveIds.size === 0) this.clearBgSubscription();
         for (const [k, v] of this.keyToAgentId.entries()) {
           if (v === agentId) this.keyToAgentId.delete(k);
         }

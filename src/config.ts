@@ -47,7 +47,6 @@ export interface AppConfig {
   staticClientRedirectUris: string[];
   disableDcr: boolean;
   extraRedirectOrigins: string[];
-  singleToolMode: boolean;
   maxScriptTimeoutMs: number;
   maxOutputChars: number;
   paseoEndpoint: string;
@@ -205,8 +204,6 @@ export function loadConfig(overrides?: Partial<AppConfig> & { targetsPath?: stri
     disableDcr: overrides?.disableDcr ?? parseBool(process.env.VPS_MCP_DISABLE_DCR, false),
     extraRedirectOrigins:
       overrides?.extraRedirectOrigins ?? splitCsv(process.env.VPS_MCP_EXTRA_REDIRECT_ORIGINS),
-    singleToolMode:
-      overrides?.singleToolMode ?? parseBool(process.env.VPS_MCP_SINGLE_TOOL, false),
     maxScriptTimeoutMs:
       overrides?.maxScriptTimeoutMs ??
       parseIntClamped(process.env.VPS_MCP_SCRIPT_TIMEOUT_MS, 18_000, 1_000, 20_000),

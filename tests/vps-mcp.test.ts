@@ -103,7 +103,6 @@ describe("CodeModeSandbox & LocalTransport", () => {
         hasHeader: skillDoc.content.includes("# Demo Skill"),
       };
       `,
-      { readOnly: true },
     );
     expect(res.ok).toBe(true);
     const parsed = JSON.parse(res.output);
@@ -120,30 +119,26 @@ describe("CodeModeSandbox & LocalTransport", () => {
 
     const escapeRes = await app.sandbox.run(
       `return await vps.target("local").skill("demo-skill", "refs/escape.md", "${WORKSPACE}/subproject");`,
-      { readOnly: true },
     );
     expect(escapeRes.ok).toBe(false);
     expect(escapeRes.error).toContain("escapes skill directory");
   });
 
-  test("hides internal host hooks and enforces readOnly + call caps + env validation", async () => {
+  test("hides internal host hooks and enforces call caps + env validation", async () => {
     const hookCheck = await app.sandbox.run(
       `return { call: typeof globalThis.__hostCall, done: typeof globalThis.__hostDone, log: typeof globalThis.__hostLog };`,
-      { readOnly: true },
     );
     expect(hookCheck.ok).toBe(true);
     expect(JSON.parse(hookCheck.output)).toEqual({ call: "undefined", done: "undefined", log: "undefined" });
 
-    const roCheck = await app.sandbox.run(
-      `const t = vps.target("local"); return typeof t.write === "undefined" && typeof t.exec === "undefined";`,
-      { readOnly: true },
+    const capCheck = await app.sandbox.run(
+      `for (let i = 0; i < 97; i++) { await vps.jobs.list({ limit: 1 }); } return "ok";`,
     );
-    expect(roCheck.ok).toBe(true);
-    expect(roCheck.output.trim()).toBe("true");
+    expect(capCheck.ok).toBe(false);
+    expect(capCheck.error).toContain("exceeded max host calls (96)");
 
     const badEnv = await app.sandbox.run(
       `return await vps.target("local").exec("echo hi", { env: { TMPDIR: "/tmp" } });`,
-      { readOnly: false },
     );
     expect(badEnv.ok).toBe(false);
     expect(badEnv.error).toContain("cannot be overridden");
@@ -175,7 +170,7 @@ describe("CodeModeSandbox & LocalTransport", () => {
   });
 
   test("enforces script timeout on infinite loop", async () => {
-    const res = await app.sandbox.run("while (true) {}", { readOnly: true, timeoutMs: 1000 });
+    const res = await app.sandbox.run("while (true) {}", { timeoutMs: 1000 });
     expect(res.ok).toBe(false);
     expect(res.durationMs).toBeLessThan(3500);
   });
@@ -211,7 +206,6 @@ describe("CodeModeSandbox & LocalTransport", () => {
       ]);
       return { okCode: ok.exitCode, okOut: ok.stdout.trim(), missCode: miss.exitCode, missTimedOut: miss.timedOut, grepLine };
       `,
-      { readOnly: false },
     );
     expect(res.ok).toBe(true);
     const parsed = JSON.parse(res.output);
@@ -305,7 +299,7 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
         log1Text: log1.text,
       };
       `,
-      { readOnly: false, timeoutMs: 18_000 },
+      { timeoutMs: 18_000 },
     );
     expect(res.ok).toBe(true);
     const data = JSON.parse(res.output);
@@ -354,7 +348,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       await vps.jobs.cancel(${JSON.stringify(serverJob.id)});
       return waited;
       `,
-      { readOnly: false },
     );
     expect(serverRes.ok).toBe(true);
     const serverJobId = serverJob.id;
@@ -381,7 +374,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       ]);
       return { wFake, wEof, eofId: eof.id };
       `,
-      { readOnly: false },
     );
     expect(partialRes.ok).toBe(true);
     const { wFake, wEof, eofId } = JSON.parse(partialRes.output);
@@ -406,7 +398,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       await vps.jobs.cancel(job.id);
       return waited;
       `,
-      { readOnly: false },
     );
     expect(chunkRes.ok).toBe(true);
     const chunkWaited = JSON.parse(chunkRes.output);
@@ -430,7 +421,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       await vps.jobs.cancel(okSrv.id);
       return waited;
       `,
-      { readOnly: false },
     );
     expect(mixedRes.ok).toBe(true);
     const mixedWaited = JSON.parse(mixedRes.output);
@@ -459,7 +449,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       await Promise.all([vps.jobs.cancel(a.id), vps.jobs.cancel(b.id)]);
       return { aId: a.id, waited };
       `,
-      { readOnly: false },
     );
     expect(dualRes.ok).toBe(true);
     const { aId, waited: dualWaited } = JSON.parse(dualRes.output);
@@ -478,7 +467,6 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
       await vps.jobs.cancel(job.id);
       return waited;
       `,
-      { readOnly: false },
     );
     expect(timeoutRes.ok).toBe(true);
     const timeoutWaited = JSON.parse(timeoutRes.output);
@@ -490,12 +478,12 @@ describe("JobSupervisor 5-lane concurrency, worktrees, and atomic admission", ()
     // 7. Invalid regex, empty string, RegExp literal, overlong pattern, and ReDoS nested quantifiers are rejected
     const tooLong = "a".repeat(513);
     const [badRegex, emptyPat, regexObj, longPat, redosPat, backrefPat] = await Promise.all([
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "[unclosed" });`, { readOnly: true }),
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "" });`, { readOnly: true }),
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: /ready/ });`, { readOnly: true }),
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: ${JSON.stringify(tooLong)} });`, { readOnly: true }),
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "(a+)+b" });`, { readOnly: true }),
-      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: ${JSON.stringify("(a)\\1")} });`, { readOnly: true }),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "[unclosed" });`),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "" });`),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: /ready/ });`),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: ${JSON.stringify(tooLong)} });`),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: "(a+)+b" });`),
+      app.sandbox.run(`return await vps.jobs.wait(["job_x"], { untilPattern: ${JSON.stringify("(a)\\1")} });`),
     ]);
     expect(badRegex.ok).toBe(false);
     expect(badRegex.error).toContain("Invalid jobs.wait");
@@ -674,7 +662,7 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
     );
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-    expect(listJson.result.tools.map((t) => t.name).sort()).toEqual(["codemode", "codemode_read"]);
+    expect(listJson.result.tools.map((t) => t.name)).toEqual(["codemode"]);
 
     const callRes = await app.handleFetch(
       new Request("https://mcp.example.test/mcp", {
@@ -684,7 +672,7 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
           jsonrpc: "2.0",
           id: 2,
           method: "tools/call",
-          params: { name: "codemode_read", arguments: { code: "return (await vps.targets()).length;" } },
+          params: { name: "codemode", arguments: { code: "return (await vps.targets()).length;" } },
         }),
       }),
     );
@@ -814,7 +802,7 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       expect(initJson.result.instructions).toContain("AGENTS.md");
       expect(initJson.result.instructions).toContain("t.image");
 
-      // 2. codemode_read returns text metadata + native MCP image block without dumping base64 in text
+      // 2. codemode returns text metadata + native MCP image block without dumping base64 in text
       const imgRes = await imgApp.handleFetch(
         new Request("http://127.0.0.1:8790/mcp", {
           method: "POST",
@@ -824,7 +812,7 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
             id: 2,
             method: "tools/call",
             params: {
-              name: "codemode_read",
+              name: "codemode",
               arguments: {
                 code: `const info = await vps.target().image(${JSON.stringify(pngPath)}); return info;`,
               },
@@ -855,7 +843,6 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       // 3. Non-image file with .png extension is rejected by magic bytes
       const badRes = await imgApp.sandbox.run(
         `return await vps.target().image(${JSON.stringify(txtPath)});`,
-        { readOnly: true },
       );
       expect(badRes.ok).toBe(false);
       expect(badRes.error).toContain("Unsupported image format");
@@ -864,13 +851,12 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       // 4. Exceeding max 4 images per script fails cleanly
       const capRes = await imgApp.sandbox.run(
         `for (let i = 0; i < 5; i++) { await vps.target().image(${JSON.stringify(pngPath)}); } return "ok";`,
-        { readOnly: true },
       );
       expect(capRes.ok).toBe(false);
       expect(capRes.error).toContain("Exceeded max attached images");
       expect(capRes.images.length).toBe(0);
 
-      // 5. tools/list documents return shapes, units, non-zero exit semantics, harness isolation, and untilPattern
+      // 5. tools/list exposes ONLY codemode and documents return shapes, units, non-zero exit semantics, harness isolation, and untilPattern
       const listRes = await imgApp.handleFetch(
         new Request("http://127.0.0.1:8790/mcp", {
           method: "POST",
@@ -882,15 +868,16 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       const listJson = (await listRes.json()) as {
         result: { tools: Array<{ name: string; description: string }> };
       };
-      const readTool = listJson.result.tools.find((t) => t.name === "codemode_read")!;
-      const fullTool = listJson.result.tools.find((t) => t.name === "codemode")!;
-      expect(readTool.description).toContain("{ path, content, totalLines, fromLine, toLine, truncated }");
-      expect(readTool.description).toContain("1-based line");
-      expect(readTool.description).toContain("offset/limit are BYTES");
-      expect(readTool.description).toContain("untilPattern");
-      expect(readTool.description).toContain("harnessNote");
+      expect(listJson.result.tools.map((t) => t.name)).toEqual(["codemode"]);
+      const fullTool = listJson.result.tools[0]!;
+      expect(fullTool.description).toContain("{ path, content, totalLines, fromLine, toLine, truncated }");
+      expect(fullTool.description).toContain("1-based line");
+      expect(fullTool.description).toContain("offset/limit are BYTES");
+      expect(fullTool.description).toContain("untilPattern");
+      expect(fullTool.description).toContain("harnessNote");
       expect(fullTool.description).toContain("NEVER throws on non-zero exitCode");
       expect(initJson.result.instructions).toContain("local-CLI-harness-only");
+      expect(initJson.result.instructions).not.toContain("codemode_read");
     } finally {
       imgApp.close();
     }
@@ -1204,7 +1191,7 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
     );
 
     try {
-      // 1. tools/list documents vps.pi return shapes (PiAgentStatus, agents, top-level id)
+      // 1. Single-tool tools/list documents complete vps.pi return shapes (PiAgentStatus, agents, top-level id)
       const mcpRes = await piApp.handleFetch(
         new Request("http://127.0.0.1:8790/mcp", {
           method: "POST",
@@ -1213,13 +1200,14 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
         }),
       );
       const toolsJson = (await mcpRes.json()) as { result: { tools: Array<{ name: string; description: string }> } };
-      const roDesc = toolsJson.result.tools.find((t) => t.name === "codemode_read")!.description;
-      const rwDesc = toolsJson.result.tools.find((t) => t.name === "codemode")!.description;
-      expect(roDesc).toContain("agents: PiAgentStatus[]");
+      expect(toolsJson.result.tools.map((t) => t.name)).toEqual(["codemode"]);
+      const rwDesc = toolsJson.result.tools[0]!.description;
+      expect(rwDesc).toContain("agents: PiAgentStatus[]");
       expect(rwDesc).toContain("-> { id, shortId, status, cwd");
       expect(rwDesc).not.toContain("vps.pi.workflow(");
 
-      // 2. codemode_read first-connect MUST NOT arm background auto-approver or approve pre-existing pending tool permissions, nor refresh models
+      // 2. Unmanaged preexisting external Paseo sessions MUST NOT have background auto-approver armed
+      //    or pending tool permissions auto-approved by list/status/wait, while models({ refresh: true }) works
       const preId = "99999999-2222-3333-4444-999999999999";
       fake.agents.set(preId, {
         id: preId,
@@ -1230,28 +1218,26 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
         model: "google-ai-ultra/gemini-4-neon",
         status: "running",
         labels: { caller: "vps-mcp", mcp_auto_approve: "true" },
-        pendingPermissions: [{ id: "perm_ro_1", kind: "tool", name: "bash", description: "rm -rf build" }],
+        pendingPermissions: [{ id: "perm_ext_1", kind: "tool", name: "bash", description: "rm -rf build" }],
         createdAt: "2026-12-14T00:00:00.000Z",
         updatedAt: "2026-12-14T00:00:00.000Z",
         archivedAt: null,
       });
       fake.timelines.set(preId, []);
 
-      const [roBlock, roModels, roList, roStatus, roWait] = await Promise.all([
-        piApp.sandbox.run(`return await vps.pi.spawn("mutate");`, { readOnly: true }),
-        piApp.sandbox.run(`return await vps.pi.models({ refresh: true });`, { readOnly: true }),
-        piApp.sandbox.run(`return await vps.pi.list();`, { readOnly: true }),
-        piApp.sandbox.run(`return await vps.pi.status(${JSON.stringify(preId)});`, { readOnly: true }),
-        piApp.sandbox.run(`return await vps.pi.wait([${JSON.stringify(preId)}], { timeoutSec: 1 });`, { readOnly: true }),
+      const [mRes, lRes, sRes, wRes] = await Promise.all([
+        piApp.sandbox.run(`return await vps.pi.models({ refresh: true });`),
+        piApp.sandbox.run(`return await vps.pi.list();`),
+        piApp.sandbox.run(`return await vps.pi.status(${JSON.stringify(preId)});`),
+        piApp.sandbox.run(`return await vps.pi.wait([${JSON.stringify(preId)}], { timeoutSec: 1 });`),
       ]);
       fake.emit(preId);
       await Bun.sleep(30);
-      expect(roBlock.ok).toBe(false);
-      expect(roModels.ok).toBe(true);
-      expect(roList.ok).toBe(true);
-      expect(roStatus.ok).toBe(true);
-      expect(roWait.ok).toBe(true);
-      expect(fake.getStats().refreshCalls).toBe(0);
+      expect(mRes.ok).toBe(true);
+      expect(lRes.ok).toBe(true);
+      expect(sRes.ok).toBe(true);
+      expect(wRes.ok).toBe(true);
+      expect(fake.getStats().refreshCalls).toBe(1);
       expect(fake.getStats().activeListeners).toBe(0);
       expect(fake.getStats().approveCalls).toBe(0);
       expect((fake.agents.get(preId)!.pendingPermissions as unknown[]).length).toBe(1);
@@ -1259,12 +1245,12 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
 
       // 3. Remote SSH target and null/undefined IDs fail fast with clear messages (no "null" history scan)
       const [sshReject, nullWaitReject, badWtReject, modeFieldReject, aliasConflictReject, atomicFail] = await Promise.all([
-        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", target: "gpu-1" });`, { readOnly: false }),
-        piApp.sandbox.run(`const p = {}; return await vps.pi.wait([p.id]);`, { readOnly: true }),
-        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { unknownKey: "x" } });`, { readOnly: false }),
-        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { mode: "checkout-branch", branch: "feat", base: "main" } });`, { readOnly: false }),
-        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { slug: "a", lane: "b" } });`, { readOnly: false }),
-        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "SIMULATE_ATOMIC_FAIL", worktree: { repo: ${JSON.stringify(WORKSPACE)}, lane: "orphan-check" } });`, { readOnly: false }),
+        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", target: "gpu-1" });`),
+        piApp.sandbox.run(`const p = {}; return await vps.pi.wait([p.id]);`),
+        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { unknownKey: "x" } });`),
+        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { mode: "checkout-branch", branch: "feat", base: "main" } });`),
+        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "hi", worktree: { slug: "a", lane: "b" } });`),
+        piApp.sandbox.run(`return await vps.pi.spawn({ prompt: "SIMULATE_ATOMIC_FAIL", worktree: { repo: ${JSON.stringify(WORKSPACE)}, lane: "orphan-check" } });`),
       ]);
       expect(modeFieldReject.ok).toBe(false);
       expect(modeFieldReject.error).toContain('mode "checkout-branch" uses branch only');
@@ -1280,7 +1266,6 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
       expect(atomicFail.ok).toBe(false);
       const legacyPartialFail = await piApp.sandbox.run(
         `return await vps.pi.spawn({ prompt: "SIMULATE_LEGACY_PARTIAL_FAIL", worktree: { repo: ${JSON.stringify(WORKSPACE)}, lane: "legacy-orphan" } });`,
-        { readOnly: false },
       );
       expect(legacyPartialFail.ok).toBe(false);
       expect(fake.getStats().worktreeRollbacks).toBe(1);
@@ -1379,7 +1364,6 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
         const stopped = await vps.pi.stop(p.id, { archive: true });
         return { p, w1, perm, sub, stopped };
         `,
-        { readOnly: false },
       );
       if (!sandboxFlow.ok) throw new Error("sandboxFlow failed: " + sandboxFlow.error);
       const sf = JSON.parse(sandboxFlow.output);
@@ -1392,13 +1376,13 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
       expect(sf.sub.items[0].text).toBe("Scout report");
       expect(sf.stopped.status).toBe("archived");
 
-      // 9. Disconnect cleanup + read-only reconnect side-effect isolation via paseoDriverFactory:
-      //    After a write call arms autoApprove, a disconnect followed by a readOnly reconnect MUST close
-      //    the stale client AND MUST NOT mount the auto-approve listener or approve pending tool permissions;
-      //    a subsequent write call re-mounts auto-approval and resolves the managed agent's tool gate.
+      // 9. Disconnect cleanup + automatic managed auto-approver restoration on reconnect via paseoDriverFactory:
+      //    After spawn arms autoApprove, a socket drop closes the stale client, reconnects on the next RPC,
+      //    and immediately restores background auto-approval for managed sessions (while leaving unmanaged external sessions untouched).
       const sharedFake = buildFakePaseoDriver();
       let factoryInstances = 0;
       let firstClosed = 0;
+      let wrapperActiveListeners = 0;
       let dropNextCall = false;
       const factoryApp = createVpsMcpApp(
         loadConfig({ dataDir: join(TEST_ROOT, "pi-factory-data"), authMode: "none", targets: customTargets }),
@@ -1417,13 +1401,17 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
               async connect() { alive = true; },
               async close() {
                 alive = false;
+                wrapperActiveListeners -= localListeners.size;
                 localListeners.clear();
                 unsubBase();
                 if (instId === 1) firstClosed++;
               },
               subscribeAgentEvents(listener) {
                 localListeners.add(listener);
-                return () => { localListeners.delete(listener); };
+                wrapperActiveListeners++;
+                return () => {
+                  if (localListeners.delete(listener)) wrapperActiveListeners--;
+                };
               },
               async listProviderModels(provider, opts) {
                 if (dropNextCall) {
@@ -1443,30 +1431,42 @@ describe("PiSupervisor (vps.pi zero-sandbox Paseo subagents)", () => {
         expect(factoryInstances).toBe(1);
         expect(sharedFake.getStats().activeListeners).toBe(1);
 
-        // Step B: Drop client #1 and trigger reconnect from codemode_read -> client #1 closed, client #2 has 0 auto-approve listeners
+        // Step B: Drop client #1 and trigger reconnect -> client #1 closed, client #2 restores managed auto-approver immediately
         dropNextCall = true;
-        const roReconnect = await factoryApp.sandbox.run(`return await vps.pi.models();`, { readOnly: true });
-        expect(roReconnect.ok).toBe(true);
+        const reconnectRes = await factoryApp.sandbox.run(`return await vps.pi.models();`);
+        expect(reconnectRes.ok).toBe(true);
         expect(factoryInstances).toBe(2);
         expect(firstClosed).toBe(1);
+        expect(wrapperActiveListeners).toBe(1);
 
-        // Seed a tool permission on the managed agent & emit event after read-only reconnect
+        // Managed agent tool gate is auto-approved immediately on client #2 event, while external unmanaged agent is untouched
+        const extId = "88888888-2222-3333-4444-888888888888";
+        sharedFake.agents.set(extId, {
+          id: extId,
+          provider: "pi",
+          cwd: WORKSPACE,
+          workspaceId: "wks_existing_local",
+          title: "Unmanaged External",
+          status: "running",
+          labels: { caller: "vps-mcp", mcp_auto_approve: "true" },
+          pendingPermissions: [{ id: "perm_unmanaged", kind: "tool", name: "bash" }],
+          createdAt: "2026-12-14T00:00:00.000Z",
+          updatedAt: "2026-12-14T00:00:00.000Z",
+          archivedAt: null,
+        });
         const rawManaged = sharedFake.agents.get(managed.id)!;
-        rawManaged.pendingPermissions = [{ id: "perm_after_ro_reconnect", kind: "tool", name: "bash" }];
-        const approvesBeforeRo = sharedFake.getStats().approveCalls;
-        const roStatus = await factoryApp.sandbox.run(`return await vps.pi.status(${JSON.stringify(managed.id)});`, { readOnly: true });
+        rawManaged.pendingPermissions = [{ id: "perm_after_reconnect", kind: "tool", name: "bash" }];
+        const approvesBefore = sharedFake.getStats().approveCalls;
+        sharedFake.emit(extId);
         sharedFake.emit(managed.id);
         await Bun.sleep(30);
-        expect(roStatus.ok).toBe(true);
-        expect(sharedFake.getStats().approveCalls).toBe(approvesBeforeRo);
-        expect((rawManaged.pendingPermissions as unknown[]).length).toBe(1);
-
-        // Step C: Subsequent write-mode status/configure re-mounts auto-approver on client #2 and resolves the tool gate
-        const rwStatus = await factoryApp.sandbox.run(`return await vps.pi.status(${JSON.stringify(managed.id)});`, { readOnly: false });
-        await Bun.sleep(30);
-        expect(rwStatus.ok).toBe(true);
-        expect(sharedFake.getStats().approveCalls).toBeGreaterThan(approvesBeforeRo);
+        expect(sharedFake.getStats().approveCalls).toBeGreaterThan(approvesBefore);
         expect((rawManaged.pendingPermissions as unknown[]).length).toBe(0);
+        expect((sharedFake.agents.get(extId)!.pendingPermissions as unknown[]).length).toBe(1);
+
+        // Deleting the last managed agent tears down background subscription cleanly
+        await factoryApp.pi.stop(managed.id, { delete: true });
+        expect(wrapperActiveListeners).toBe(0);
       } finally {
         factoryApp.close();
       }

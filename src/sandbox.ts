@@ -27,7 +27,6 @@ import { type ImageMimeType, type TextEdit, type TransportRegistry } from "./tra
  * - Fresh QuickJS VM per call with 64 MiB memory cap, 512 KiB stack cap, deadline interruptHandler.
  * - Host bridge hooks are captured inside the bootstrap closure and deleted from globalThis
  *   before user code executes.
- * - Both guest facade and host dispatcher enforce readOnly restrictions.
  * - Per-script caps bound total (96) and in-flight (24) host calls; all deferred handles are disposed.
  */
 
@@ -63,27 +62,6 @@ const MAX_CONCURRENT_CALLS = 24;
 const MAX_IMAGES_PER_SCRIPT = 4;
 const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
 
-const READ_ONLY_OPS = new Set([
-  "targets.list",
-  "target.read",
-  "target.image",
-  "target.grep",
-  "target.find",
-  "target.agents",
-  "target.skills",
-  "target.skill",
-  "jobs.list",
-  "jobs.wait",
-  "jobs.logs",
-  "drive.ls",
-  "drive.readText",
-  "pi.models",
-  "pi.list",
-  "pi.status",
-  "pi.wait",
-  "pi.subagent",
-]);
-
 let compiledWasmPromise: Promise<WebAssembly.Module> | null = null;
 
 async function getQuickJsModule(): Promise<WebAssembly.Module> {
@@ -99,17 +77,7 @@ async function getQuickJsModule(): Promise<WebAssembly.Module> {
   return compiledWasmPromise;
 }
 
-function buildGuestBootstrap(readOnly: boolean): string {
-  const jobsExpr = readOnly
-    ? "__jobsBase"
-    : '{ ...__jobsBase, spawn: (target, cmd, opts) => __call("jobs.spawn", { target, cmd, ...(opts || {}) }), cancel: (id, opts) => __call("jobs.cancel", { id, ...(opts || {}) }) }';
-  const driveExpr = readOnly
-    ? "__driveBase"
-    : '{ ...__driveBase, push: (target, localPath, remotePath) => __call("drive.push", { target, localPath, remotePath }), pull: (target, remotePath, localPath) => __call("drive.pull", { target, remotePath, localPath }), publishManifest: (runId, payload) => __call("drive.publishManifest", { runId, payload }) }';
-  const piExpr = readOnly
-    ? "__piBase"
-    : '{ ...__piBase, spawn: (opts) => __call("pi.spawn", typeof opts === "string" ? { prompt: opts } : (opts || {})), send: (id, prompt, opts) => __call("pi.send", { ...(opts || {}), id, prompt }), steer: (id, prompt, opts) => __call("pi.steer", { ...(opts || {}), id, prompt }), followUp: (id, prompt, opts) => __call("pi.followUp", { ...(opts || {}), id, prompt }), configure: (id, patch) => __call("pi.configure", { id, patch: patch || {} }), permit: (id, opts) => __call("pi.permit", { ...(opts || {}), id }), stop: (id, opts) => __call("pi.stop", { ...(opts || {}), id }) }';
-
+function buildGuestBootstrap(): string {
   return [
     "const __hc = globalThis.__hostCall;",
     "const __hl = globalThis.__hostLog;",
@@ -121,55 +89,55 @@ function buildGuestBootstrap(readOnly: boolean): string {
     '  warn: (...a) => __hl("[warn] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),',
     '  error: (...a) => __hl("[error] " + a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ")),',
     "});",
-    "const __makeTarget = (name) => {",
-    "  const base = {",
-    "    name,",
-    '    read: (path, opts) => __call("target.read", { target: name, path, ...(opts || {}) }),',
-    '    image: (path, opts) => __call("target.image", { target: name, path, ...(opts || {}) }),',
-    '    grep: (pattern, path, opts) => __call("target.grep", { target: name, pattern, path, ...(opts || {}) }),',
-    '    find: (glob, path, opts) => __call("target.find", { target: name, glob, path, ...(opts || {}) }),',
-    '    agents: (cwd) => __call("target.agents", { target: name, cwd }),',
-    '    skills: (cwd) => __call("target.skills", { target: name, cwd }),',
-    '    skill: (skillName, relPath, cwd) => __call("target.skill", { target: name, name: skillName, relPath, cwd }),',
-    "  };",
-    readOnly
-      ? "  return Object.freeze(base);"
-      : [
-          "  return Object.freeze({",
-          "    ...base,",
-          '    write: (path, content, opts) => __call("target.write", { target: name, path, content, ...(opts || {}) }),',
-          '    edit: (path, edits, opts) => __call("target.edit", { target: name, path, edits, ...(opts || {}) }),',
-          '    exec: (cmd, opts) => __call("target.exec", { target: name, cmd, ...(opts || {}) }),',
-          '    spawn: (cmd, opts) => __call("jobs.spawn", { target: name, cmd, ...(opts || {}) }),',
-          "    worktree: Object.freeze({",
-          '      ensure: (repo, lane, baseRef) => __call("worktree.ensure", { target: name, repo, lane, baseRef }),',
-          '      remove: (repo, lane) => __call("worktree.remove", { target: name, repo, lane }),',
-          "    }),",
-          "  });",
-        ].join("\n"),
-    "};",
-    "const __jobsBase = {",
-    '  list: (opts) => __call("jobs.list", opts || {}),',
-    '  wait: (ids, opts) => __call("jobs.wait", { ids, ...(opts || {}) }),',
-    '  logs: (id, opts) => __call("jobs.logs", { id, ...(opts || {}) }),',
-    "};",
-    "const __driveBase = {",
-    '  ls: (remotePath) => __call("drive.ls", { remotePath }),',
-    '  readText: (remotePath, opts) => __call("drive.readText", { remotePath, ...(opts || {}) }),',
-    "};",
-    "const __piBase = {",
-    '  models: (opts) => __call("pi.models", opts || {}),',
-    '  list: (opts) => __call("pi.list", opts || {}),',
-    '  status: (id, opts) => __call("pi.status", { ...(opts || {}), id }),',
-    '  wait: (ids, opts) => __call("pi.wait", { ...(opts || {}), ids }),',
-    '  subagent: (id, subagentId, opts) => __call("pi.subagent", { ...(opts || {}), id, subagentId }),',
-    "};",
+    "const __makeTarget = (name) => Object.freeze({",
+    "  name,",
+    '  read: (path, opts) => __call("target.read", { target: name, path, ...(opts || {}) }),',
+    '  image: (path, opts) => __call("target.image", { target: name, path, ...(opts || {}) }),',
+    '  grep: (pattern, path, opts) => __call("target.grep", { target: name, pattern, path, ...(opts || {}) }),',
+    '  find: (glob, path, opts) => __call("target.find", { target: name, glob, path, ...(opts || {}) }),',
+    '  agents: (cwd) => __call("target.agents", { target: name, cwd }),',
+    '  skills: (cwd) => __call("target.skills", { target: name, cwd }),',
+    '  skill: (skillName, relPath, cwd) => __call("target.skill", { target: name, name: skillName, relPath, cwd }),',
+    '  write: (path, content, opts) => __call("target.write", { target: name, path, content, ...(opts || {}) }),',
+    '  edit: (path, edits, opts) => __call("target.edit", { target: name, path, edits, ...(opts || {}) }),',
+    '  exec: (cmd, opts) => __call("target.exec", { target: name, cmd, ...(opts || {}) }),',
+    '  spawn: (cmd, opts) => __call("jobs.spawn", { target: name, cmd, ...(opts || {}) }),',
+    "  worktree: Object.freeze({",
+    '    ensure: (repo, lane, baseRef) => __call("worktree.ensure", { target: name, repo, lane, baseRef }),',
+    '    remove: (repo, lane) => __call("worktree.remove", { target: name, repo, lane }),',
+    "  }),",
+    "});",
     "const vps = Object.freeze({",
     '  targets: () => __call("targets.list", {}),',
     '  target: (name = "local") => __makeTarget(String(name)),',
-    `  jobs: Object.freeze(${jobsExpr}),`,
-    `  drive: Object.freeze(${driveExpr}),`,
-    `  pi: Object.freeze(${piExpr}),`,
+    "  jobs: Object.freeze({",
+    '    list: (opts) => __call("jobs.list", opts || {}),',
+    '    wait: (ids, opts) => __call("jobs.wait", { ids, ...(opts || {}) }),',
+    '    logs: (id, opts) => __call("jobs.logs", { id, ...(opts || {}) }),',
+    '    spawn: (target, cmd, opts) => __call("jobs.spawn", { target, cmd, ...(opts || {}) }),',
+    '    cancel: (id, opts) => __call("jobs.cancel", { id, ...(opts || {}) }),',
+    "  }),",
+    "  drive: Object.freeze({",
+    '    ls: (remotePath) => __call("drive.ls", { remotePath }),',
+    '    readText: (remotePath, opts) => __call("drive.readText", { remotePath, ...(opts || {}) }),',
+    '    push: (target, localPath, remotePath) => __call("drive.push", { target, localPath, remotePath }),',
+    '    pull: (target, remotePath, localPath) => __call("drive.pull", { target, remotePath, localPath }),',
+    '    publishManifest: (runId, payload) => __call("drive.publishManifest", { runId, payload }),',
+    "  }),",
+    "  pi: Object.freeze({",
+    '    models: (opts) => __call("pi.models", opts || {}),',
+    '    list: (opts) => __call("pi.list", opts || {}),',
+    '    status: (id, opts) => __call("pi.status", { ...(opts || {}), id }),',
+    '    wait: (ids, opts) => __call("pi.wait", { ...(opts || {}), ids }),',
+    '    subagent: (id, subagentId, opts) => __call("pi.subagent", { ...(opts || {}), id, subagentId }),',
+    '    spawn: (opts) => __call("pi.spawn", typeof opts === "string" ? { prompt: opts } : (opts || {})),',
+    '    send: (id, prompt, opts) => __call("pi.send", { ...(opts || {}), id, prompt }),',
+    '    steer: (id, prompt, opts) => __call("pi.steer", { ...(opts || {}), id, prompt }),',
+    '    followUp: (id, prompt, opts) => __call("pi.followUp", { ...(opts || {}), id, prompt }),',
+    '    configure: (id, patch) => __call("pi.configure", { id, patch: patch || {} }),',
+    '    permit: (id, opts) => __call("pi.permit", { ...(opts || {}), id }),',
+    '    stop: (id, opts) => __call("pi.stop", { ...(opts || {}), id }),',
+    "  }),",
     "});",
   ].join("\n");
 }
@@ -184,13 +152,8 @@ export class CodeModeSandbox {
   private async dispatch(
     op: string,
     args: Record<string, unknown>,
-    readOnly: boolean,
     attachedImages: AttachedImage[],
   ): Promise<unknown> {
-    if (readOnly && !READ_ONLY_OPS.has(op)) {
-      throw new Error(`Operation "${op}" is not permitted in codemode_read (use codemode for mutations/execution)`);
-    }
-
     const targetName = typeof args.target === "string" ? args.target : "local";
 
     switch (op) {
@@ -375,7 +338,7 @@ export class CodeModeSandbox {
         return this.deps.pi.models({
           cwd: typeof args.cwd === "string" ? args.cwd : undefined,
           target: typeof args.target === "string" ? args.target : undefined,
-          refresh: readOnly ? false : Boolean(args.refresh),
+          refresh: Boolean(args.refresh),
         });
 
       case "pi.list":
@@ -394,7 +357,6 @@ export class CodeModeSandbox {
           tail: typeof args.tail === "number" ? args.tail : undefined,
           cursor: args.cursor as PiStatusOptions["cursor"],
           includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
-          readOnly,
         });
 
       case "pi.wait": {
@@ -408,8 +370,7 @@ export class CodeModeSandbox {
           timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : undefined,
           tail: typeof args.tail === "number" ? args.tail : undefined,
           includeSubagents: typeof args.includeSubagents === "boolean" ? args.includeSubagents : undefined,
-          readOnly,
-        } satisfies PiWaitOptions & { readOnly: boolean });
+        } satisfies PiWaitOptions);
       }
 
       case "pi.subagent":
@@ -471,10 +432,9 @@ export class CodeModeSandbox {
 
   async run(
     code: string,
-    opts?: { readOnly?: boolean; timeoutMs?: number },
+    opts?: { timeoutMs?: number },
   ): Promise<SandboxResult> {
     const start = Date.now();
-    const readOnly = Boolean(opts?.readOnly);
     const timeoutMs = Math.max(
       1_000,
       Math.min(this.deps.config.maxScriptTimeoutMs, opts?.timeoutMs ?? this.deps.config.maxScriptTimeoutMs),
@@ -578,7 +538,7 @@ export class CodeModeSandbox {
 
         totalCalls++;
         activeCalls++;
-        this.dispatch(op, parsedArgs, readOnly, attachedImages).then(
+        this.dispatch(op, parsedArgs, attachedImages).then(
           (val) => {
             activeCalls--;
             if (disposed || settled) {
@@ -623,7 +583,7 @@ export class CodeModeSandbox {
 
       const wrappedSource = [
         "(() => {",
-        buildGuestBootstrap(readOnly),
+        buildGuestBootstrap(),
         "  (async () => {",
         code,
         "  })().then(",
@@ -634,7 +594,9 @@ export class CodeModeSandbox {
         "      __hd(true, encoded);",
         "    },",
         "    (e) => {",
-        "      const msg = e && e.stack ? String(e.stack) : String(e);",
+        '      const head = e && typeof e === "object" && "message" in e ? ((e.name || "Error") + ": " + String(e.message)) : String(e);',
+        '      const stack = e && typeof e === "object" && e.stack ? String(e.stack).trimEnd() : "";',
+        '      const msg = stack ? (stack.includes(head) ? stack : head + "\\n" + stack) : head;',
         "      __hd(false, msg);",
         "    },",
         "  );",
