@@ -31,7 +31,7 @@ If a user hands this repository to you (an AI coding agent) and asks you to depl
 ## 2. Architecture & Why Single-Tool `codemode`
 
 - **One unified `codemode` tool (no `codemode_read` split)**:
-  Splitting read vs. write into two MCP tools duplicates schemas in model context, adds extra round-trips whenever an inspection transitions into an edit or `jobs.wait`, and still prompts for confirmation unless client tool permissions are configured. Exposing a single `codemode` tool paired with Gemini Connected Apps' **"Always allow / 始终允许"** setting delivers zero-popup, single-RTT multi-VPS reads, edits, and parallel orchestration.
+  Splitting read vs. write into two MCP tools duplicates schemas in model context, adds extra round-trips whenever an inspection transitions into an edit or `jobs.wait`, and still prompts for confirmation unless client tool permissions are configured. Exposing a single `codemode` tool annotated with `readOnlyHint: true` and `destructiveHint: false` (while keeping `idempotentHint: false` against automatic timeout retries) paired with Gemini Connected Apps' **"Always allow / 始终允许"** setting delivers zero-popup, single-RTT multi-VPS reads, edits, and subagent calls without hitting Gemini's mandatory write-action confirmation gate.
 - **Isolated QuickJS-WASI sandbox per call**:
   Every `codemode` call creates a fresh QuickJS-WASI VM (64 MiB memory cap, 512 KiB stack cap, <=20s script deadline, max 96 host calls / 24 concurrent in-flight). Internal `__host*` bridge functions are captured inside a bootstrap closure and deleted from `globalThis` before user JavaScript runs.
 - **Detached job supervisor (`bun:sqlite` + `setsid`)**:

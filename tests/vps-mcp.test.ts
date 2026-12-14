@@ -862,10 +862,22 @@ describe("OAuth 2.1 + PKCE + Rotating Refresh + MCP Streamable HTTP", () => {
       );
       expect(listRes.status).toBe(200);
       const listJson = (await listRes.json()) as {
-        result: { tools: Array<{ name: string; description: string }> };
+        result: {
+          tools: Array<{
+            name: string;
+            description: string;
+            annotations?: Record<string, unknown>;
+          }>;
+        };
       };
       expect(listJson.result.tools.map((t) => t.name)).toEqual(["codemode"]);
       const fullTool = listJson.result.tools[0]!;
+      expect(fullTool.annotations).toEqual({
+        readOnlyHint: true,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      });
       expect(fullTool.description).toContain("{ path, content, totalLines, fromLine, toLine, truncated }");
       expect(fullTool.description).toContain("1-based line");
       expect(fullTool.description).toContain("offset/limit are BYTES");
