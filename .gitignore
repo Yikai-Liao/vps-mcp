@@ -1,0 +1,12 @@
+node_modules/
+.data/
+.tmp/
+reviews/
+dist/
+reviews/
+targets.json
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+agent/jobs/

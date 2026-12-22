@@ -1,0 +1,18 @@
+[Unit]
+Description=Local VPS fleet agent
+After=network.target
+
+[Service]
+EnvironmentFile=/etc/vps-mcp.env
+Environment="HOME=/root"
+Environment="PATH=/root/.pi/agent/bin:/root/.local/share/fnm/aliases/default/bin:/root/.local/share/pnpm/bin:/root/.bun/bin:/usr/local/go/bin:/root/go/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+UMask=0077
+RestartSec=3
+TimeoutStopSec=15
+KillMode=process
+Type=simple
+ExecStart=/opt/vps-mcp/fleet-agent --socket /opt/vps-mcp/data/agent.sock --jobs-dir /opt/vps-mcp/data/jobs
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

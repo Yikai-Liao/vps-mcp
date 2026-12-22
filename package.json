@@ -1,0 +1,23 @@
+{
+  "name": "vps-mcp",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run src/server.ts",
+    "dev:fleet": "bun run src/enroll.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "budget": "bun run scripts/check-budget.ts",
+    "build": "mkdir -p dist && TMPDIR=/root/code/vps-mcp-next-tmp bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=/root/code/vps-mcp-next-tmp bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && (cd agent && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/fleet-agent .)"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.21.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^7.0.2"
+  }
+}

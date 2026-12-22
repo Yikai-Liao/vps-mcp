@@ -1,0 +1,19 @@
+[Unit]
+Description=VPS fleet hub
+After=network-online.target easytier-hub.service cliproxyapi.service
+Wants=network-online.target easytier-hub.service cliproxyapi.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/vps-mcp.env
+Environment="HOME=/root"
+Environment="PATH=/root/.pi/agent/bin:/root/.local/share/fnm/aliases/default/bin:/root/.local/share/pnpm/bin:/root/.bun/bin:/usr/local/go/bin:/root/go/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
+UMask=0077
+RestartSec=3
+TimeoutStopSec=15
+WorkingDirectory=/opt/vps-mcp
+ExecStart=/root/.bun/bin/bun /opt/vps-mcp/fleet-hub.js
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
