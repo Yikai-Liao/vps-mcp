@@ -1,18 +1,20 @@
 {
   "name": "vps-mcp",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun run src/index.ts",
+    "dev": "bun run src/server.ts",
+    "dev:fleet": "bun run src/enroll.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
-    "build": "mkdir -p ./.tmp && TMPDIR=./.tmp bun build --target=bun node_modules/@getpaseo/client/dist/node/index.js --outfile ./.tmp/paseo-client.mjs && TMPDIR=./.tmp bun build --compile --target=bun-linux-x64 --define __PASEO_PREBUNDLED__=true src/index.ts --outfile dist/vps-mcp"
+    "budget": "bun run scripts/check-budget.ts",
+    "build": "mkdir -p dist && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && (cd agent && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/fleet-agent .)",
+    "build:bin": "mkdir -p dist && bun build --compile --minify --bytecode src/server.ts --outfile dist/vps-mcp-bin"
   },
   "dependencies": {
     "@getpaseo/client": "0.21.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "quickjs-wasi": "^3.7.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

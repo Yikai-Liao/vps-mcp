@@ -9,3 +9,4 @@ targets.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+agent/jobs/
