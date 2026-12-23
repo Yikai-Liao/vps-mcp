@@ -8,9 +8,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 func jobDir(id string) string { return filepath.Join(jobsDir, id) }
@@ -71,9 +74,17 @@ func snapshot(id string, tail int) map[string]any {
 	} else if !alive(meta.PGID) {
 		status = "failed"
 	}
-	out := map[string]any{"id": meta.ID, "target": meta.Cwd, "cwd": meta.Cwd,
+	started := meta.CreatedAt
+	if started == 0 {
+		started = meta.StartSec * 1000
+	}
+	end := time.Now().UnixMilli()
+	if err == nil && state.FinishedAt > 0 {
+		end = state.FinishedAt * 1000
+	}
+	out := map[string]any{"id": meta.ID, "cwd": meta.Cwd, "startedAt": started,
 		"cmd": meta.Cmd, "status": status, "pid": meta.PID, "exitCode": code,
-		"reachability": "ok", "elapsedMs": time.Now().UnixMilli() - meta.CreatedAt,
+		"reachability": "ok", "elapsedMs": max(0, end-started),
 		"worktreeRepo": meta.WorktreeRepo, "worktreeLane": meta.WorktreeLane}
 	if tail > 0 {
 		data, _ := os.ReadFile(filepath.Join(jobDir(id), "output.log"))
@@ -108,6 +119,21 @@ func jobCall(method string, raw json.RawMessage) (any, error) {
 	}
 }
 
+func limitOutput(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	head, tail := limit/5, limit*4/5
+	for head > 0 && !utf8.RuneStart(text[head]) {
+		head--
+	}
+	start := len(text) - tail
+	for start < len(text) && !utf8.RuneStart(text[start]) {
+		start++
+	}
+	return text[:head] + fmt.Sprintf("\n[TRUNCATED: omitted %d bytes]\n", start-head) + text[start:]
+}
+
 func procExec(m map[string]any) (any, error) {
 	seconds := num(m["timeoutSec"], 18)
 	if seconds < 1 || seconds > 18 {
@@ -119,6 +145,9 @@ func procExec(m map[string]any) (any, error) {
 	base := commandFor(m, str(m, "cmd"))
 	cmd := exec.CommandContext(ctx, base.Path, base.Args[1:]...)
 	cmd.Dir = defaultCwd(str(m, "cwd"))
+	if stdin, ok := m["stdin"].(string); ok {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	env, err := jobEnv(m["env"])
 	if err != nil {
 		return nil, err
@@ -134,8 +163,8 @@ func procExec(m map[string]any) (any, error) {
 			code = exit.ExitCode()
 		}
 	}
-	return map[string]any{"exitCode": code, "stdout": stdout.String(),
-		"stderr": stderr.String(), "timedOut": ctx.Err() != nil,
+	return map[string]any{"exitCode": code, "stdout": limitOutput(stdout.String(), 24576),
+		"stderr": limitOutput(stderr.String(), 24576), "timedOut": ctx.Err() != nil,
 		"durationMs": time.Since(start).Milliseconds()}, nil
 }
 
@@ -150,10 +179,19 @@ func jobIDs() []string {
 	return ids
 }
 
+var spawnMu sync.Mutex
+
 func spawn(m map[string]any) (any, error) {
+	// Key lookup and job creation must be atomic across concurrent RPCs.
+	spawnMu.Lock()
+	defer spawnMu.Unlock()
 	command, cwd, key := str(m, "cmd"), str(m, "cwd"), str(m, "key")
 	if command == "" {
-		return nil, fmt.Errorf("cmd required")
+		if argv, ok := stringArgs(m["argv"]); ok && len(argv) > 0 {
+			command = strings.Join(argv, " ")
+		} else {
+			return nil, fmt.Errorf("cmd or argv required")
+		}
 	}
 	worktreeRepo, worktreeLane := "", ""
 	if raw, ok := m["worktree"].(map[string]any); ok {
@@ -192,6 +230,9 @@ func spawn(m map[string]any) (any, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Dir, cmd.Stdout, cmd.Stderr = cwd, log, log
 	cmd.Env, err = jobEnv(m["env"])
+	if stdin, ok := m["stdin"].(string); ok {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
 	if err != nil {
 		_ = log.Close()
 		return nil, err
@@ -229,9 +270,43 @@ func spawn(m map[string]any) (any, error) {
 }
 
 func listJobs(m map[string]any) (any, error) {
-	var out []any
-	for _, id := range jobIDs() {
-		out = append(out, snapshot(id, num(m["tailLines"], 0)))
+	ids := jobIDs()
+	starts := make(map[string]int64, len(ids))
+	validIDs := ids[:0]
+	for _, id := range ids {
+		meta, err := readMeta(id)
+		if err != nil {
+			continue
+		}
+		starts[id] = meta.CreatedAt
+		if starts[id] == 0 {
+			starts[id] = meta.StartSec * 1000
+		}
+		validIDs = append(validIDs, id)
+	}
+	ids = validIDs
+	sort.Slice(ids, func(i, j int) bool { return starts[ids[i]] > starts[ids[j]] })
+	limit := num(m["limit"], 20)
+	if limit < 0 {
+		return nil, fmt.Errorf("limit must be non-negative")
+	}
+	statusFilter := str(m, "status")
+	if statusFilter != "" && statusFilter != "all" && statusFilter != "running" {
+		return nil, fmt.Errorf("status must be running or all")
+	}
+	out := make([]any, 0)
+	for _, id := range ids {
+		if len(out) >= limit {
+			break
+		}
+		row := snapshot(id, num(m["tailLines"], 0))
+		if statusFilter == "running" && row["status"] != "running" {
+			continue
+		}
+		if cmd, ok := row["cmd"].(string); ok && len(cmd) > 160 {
+			row["cmd"] = string([]rune(cmd)[:min(160, len([]rune(cmd)))]) + "…"
+		}
+		out = append(out, row)
 	}
 	return out, nil
 }
@@ -252,7 +327,7 @@ func logs(m map[string]any) (any, error) {
 	}
 	offset, limit := num(m["offset"], 0), num(m["limit"], 65536)
 	offset = clamp(offset, 0, len(data))
-	limit = clamp(limit, 256, 65536)
+	limit = clamp(limit, 1, 65536)
 	end := offset + limit
 	if end > len(data) {
 		end = len(data)
@@ -373,7 +448,26 @@ func jobEnv(raw any) ([]string, error) {
 	return env, nil
 }
 
+func stringArgs(raw any) ([]string, bool) {
+	values, ok := raw.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		s, ok := value.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, s)
+	}
+	return out, true
+}
+
 func commandFor(m map[string]any, command string) *exec.Cmd {
+	if argv, ok := stringArgs(m["argv"]); ok && len(argv) > 0 {
+		return exec.Command(argv[0], argv[1:]...)
+	}
 	args := []string{"-lc", command}
 	if m["heavy"] == true {
 		if _, err := os.Stat("/usr/local/bin/heavy-build"); err == nil {

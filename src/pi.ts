@@ -9,8 +9,11 @@ export type { PiAgentSummary, PiAgentStatus } from "./types.ts";
 type Client = ReturnType<typeof createLeanHostClient>;
 type Row = Record<string, any>;
 const obj = (v: unknown): Row => v && typeof v === "object" ? v as Row : {};
-const normTarget = (t?: unknown): string =>
-  typeof t !== "string" || !t || t === "us-agent" ? "local" : t;
+const normTarget = (t: unknown, config?: AppConfig): string => {
+  const value = typeof t === "string" ? t : "";
+  return !value || value === "local" || value === (config?.localNodeId || "local") ||
+    (config?.localAliases ?? []).includes(value) ? "local" : value;
+};
 
 const summarize = (v: unknown, target?: string): PiAgentSummary => {
   const a = obj(v), id = String(a.id ?? ""), labels = obj(a.labels) as Record<string, string>;
@@ -50,7 +53,7 @@ export class PiSupervisor {
   }
 
   private clientFor(rawTarget?: unknown): { target: string; client: Client } {
-    const target = normTarget(rawTarget);
+    const target = normTarget(rawTarget, this.config);
     const existing = this.clients.get(target);
     if (existing) { existing.ensureConnected?.(); return { target, client: existing }; }
     let rawEndpoint = this.config.paseoEndpoint, password: string | undefined;
@@ -107,7 +110,7 @@ export class PiSupervisor {
   private async resolve(id: string, requestedTarget?: unknown): Promise<{
     raw: Row; target: string; client: Client;
   }> {
-    const hinted = requestedTarget ? normTarget(requestedTarget)
+    const hinted = requestedTarget ? normTarget(requestedTarget, this.config)
       : this.agentTargets.get(id) ?? this.agentTargets.get(id.slice(0, 7));
     const candidates = hinted ? [hinted] : ["local", ...[...this.clients.keys()]
       .filter((k) => k !== "local")];
@@ -171,6 +174,27 @@ export class PiSupervisor {
   }
 
   async dispatch(method: string, args: unknown[]): Promise<unknown> {
+    const allowed: Record<string, string[]> = {
+      models: ["target", "cwd", "refresh"], list: ["target", "includeArchived", "status", "cwd", "limit", "verbose"],
+      status: ["target", "tail", "includeSubagents"], subagent: ["target", "tail"],
+      wait: ["target", "timeoutSec", "mode", "tail", "includeSubagents"],
+      spawn: ["target", "cwd", "labels", "autoApprove", "key", "model", "thinking", "title", "prompt", "background", "workspaceId", "worktree", "wait", "timeoutSec", "mode", "tail", "includeSubagents"],
+      send: ["target", "behavior", "wait", "timeoutSec", "mode", "tail", "includeSubagents"],
+      steer: ["target", "wait", "timeoutSec", "mode", "tail", "includeSubagents"],
+      followUp: ["target", "wait", "timeoutSec", "mode", "tail", "includeSubagents"],
+      configure: ["target", "model", "thinking", "title", "labels", "autoApprove"],
+      permit: ["target", "all", "requestId", "behavior", "selectedActionId", "updatedInput", "message"],
+      stop: ["target", "delete", "archive"],
+    };
+    const optionsIndex = ["models", "list", "spawn"].includes(method) ? 0 :
+      ["subagent", "send", "steer", "followUp"].includes(method) ? 2 : 1;
+    const value = args[optionsIndex];
+    if (allowed[method] && value !== undefined) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError(`pi.${method}: options must be an object`);
+      for (const key of Object.keys(value)) {
+        if (!allowed[method]!.includes(key)) throw new TypeError(`pi.${method}: unknown option "${key}" (allowed: ${allowed[method]!.join(", ")})`);
+      }
+    }
     switch (method) {
       case "models": {
         const opts = obj(args[0]), { target, client } = this.clientFor(opts.target);
@@ -188,7 +212,9 @@ export class PiSupervisor {
             (!opts.status || a.status === opts.status) && (!opts.cwd || a.cwd === opts.cwd));
         for (const a of agents) this.remember(a.id, target);
         if (typeof opts.limit === "number") agents = agents.slice(0, Math.max(0, opts.limit));
-        return agents;
+        if (opts.verbose) return agents;
+        return agents.map((a) => ({id:a.id, shortId:a.shortId, status:a.status, model:a.model,
+          cwd:a.cwd, title:typeof a.title === "string" ? a.title.slice(0, 80) : a.title, updatedAt:a.updatedAt}));
       }
       case "status": {
         const opts = obj(args[1]);

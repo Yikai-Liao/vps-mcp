@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { RpcHub } from "../src/rpc-hub.ts";
 import { sha256Hex } from "../src/config.ts";
 import type { AppConfig } from "../src/config.ts";
@@ -8,7 +9,7 @@ import type { AppConfig } from "../src/config.ts";
 const active: Array<{ server: ReturnType<typeof Bun.serve>; hub: RpcHub; dir: string }> = [];
 
 async function setup(graceMs = 100) {
-  const dir = await mkdtemp("/root/code/vps-mcp-next-tmp/uplink-");
+  const dir = await mkdtemp(join(tmpdir(), "vps-mcp-uplink-"));
   await mkdir(join(dir, "nodes"));
   const token = "uplink-test-token";
   await Bun.write(join(dir, "nodes/node.json"), JSON.stringify({

@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync, existsSync, mkdirSync, unlinkSync, chmodSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { safeEqual, sha256Hex, type AppConfig } from "./config.ts";
 import type { NodeManifest, RpcRequest, RpcResponse } from "./types.ts";
 
@@ -16,6 +17,7 @@ export class RpcHub {
     reject: (error: Error) => void;
     ws?: Bun.ServerWebSocket<PeerData>;
     onClose?: () => void;
+    connKey?: unknown;
   }>();
   private localSocket: LocalSocket | undefined;
   private localConnect: Promise<LocalSocket> | undefined;
@@ -23,6 +25,7 @@ export class RpcHub {
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private closed = false;
   private localBuffer = "";
+  private readonly peerConnections = new Map<string, { socket?: LocalSocket; connecting?: Promise<LocalSocket>; sshProc?: ReturnType<typeof Bun.spawn>; fwdSocketPath?: string; activeHost?: string; buffer: string }>();
   private nextId = 1;
   private readonly laneWaiters = new Map<string, Set<() => void>>();
   readonly websocket: Bun.WebSocketHandler<PeerData> = {
@@ -55,7 +58,7 @@ export class RpcHub {
         if (item.ws === ws) item.onClose?.();
       }
     },
-    message: (_ws, raw) => { this.handleResponse(String(raw)); },
+    message: (ws, raw) => { this.handleResponse(String(raw), ws); },
   };
   constructor(private readonly config: AppConfig, private readonly graceMs = 4000) {
     this.pingTimer = setInterval(() => {
@@ -77,6 +80,8 @@ export class RpcHub {
       }
     });
   }
+  hasPeerConfig(target: string): boolean { return (this.config.peers ?? []).some((peer) => peer.id === target); }
+
   isOnline(target: string): boolean {
     return target === "local"
       ? existsSync(this.config.localAgentSocket)
@@ -87,6 +92,7 @@ export class RpcHub {
   ): Promise<T> {
     if (target === "local") return this.callLocal<T>(method, params, timeoutMs);
     let lanes = this.peers.get(target);
+    if (!lanes?.size && this.hasPeerConfig(target)) return this.callPeer<T>(target, method, params, timeoutMs);
     if (!lanes?.size && this.graceMs > 0) {
       await new Promise<void>((resolve) => {
         let waiters = this.laneWaiters.get(target);
@@ -127,6 +133,65 @@ export class RpcHub {
     throw new Error(`Target offline: ${target}`);
   }
 
+  private async callPeer<T>(target: string, method: string, params: unknown, timeoutMs: number): Promise<T> {
+    const peer = this.config.peers!.find((item) => item.id === target)!;
+    let state = this.peerConnections.get(target);
+    if (!state) { state = { buffer: "" }; this.peerConnections.set(target, state); }
+    if (!state.socket) {
+      if (!state.connecting) state.connecting = this.connectPeer(peer, state).finally(() => { state!.connecting = undefined; });
+      await state.connecting;
+    }
+    const socket = state.socket!;
+    return this.send<T>(method, params, timeoutMs, (request) => {
+      if (socket.write(JSON.stringify(request) + "\n") < 0) throw new Error(`Peer socket closed: ${target}`);
+    }, undefined, undefined, socket);
+  }
+
+  private async connectPeer(peer: NonNullable<AppConfig["peers"]>[number], state: { socket?: LocalSocket; sshProc?: ReturnType<typeof Bun.spawn>; fwdSocketPath?: string; activeHost?: string; buffer: string }): Promise<LocalSocket> {
+    const hosts = peer.localSocket ? [undefined] : peer.sshHosts;
+    let lastError: unknown;
+    for (const host of hosts) {
+      let path = peer.localSocket;
+      if (host) {
+        const normal = join(this.config.dataDir, "peer-sockets");
+        mkdirSync(normal, { recursive: true, mode: 0o700 }); chmodSync(normal, 0o700);
+        path = join(normal, `${peer.id}-${process.pid}.sock`);
+        if (Buffer.byteLength(path) > 100) { const short = join(tmpdir(), `vps-peer-${process.pid}`); mkdirSync(short, { recursive: true, mode: 0o700 }); chmodSync(short, 0o700); path = join(short, `${peer.id}.sock`); }
+        try { unlinkSync(path); } catch {}
+        state.fwdSocketPath = path; state.activeHost = host;
+        state.sshProc = Bun.spawn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new", "-N", "-L", `${path}:${peer.remoteSocket}`, host], { stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+        const sshProc = state.sshProc;
+        void sshProc.exited.then(() => {
+          if (state.sshProc !== sshProc) return;
+          const socket = state.socket;
+          state.sshProc = undefined;
+          state.socket = undefined;
+          if (socket) {
+            socket.end();
+            this.rejectPending(new Error(`SSH tunnel for peer ${peer.id} exited`), socket);
+          }
+          if (state.fwdSocketPath) {
+            try { unlinkSync(state.fwdSocketPath); } catch {}
+          }
+        });
+      }
+      try {
+        let socket: LocalSocket | undefined;
+        const until = Date.now() + (host ? 2500 : 2500);
+        while (Date.now() < until) {
+          if (state.sshProc && await Promise.race([state.sshProc.exited.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 20))])) throw new Error(`SSH exited for ${host}`);
+          state.buffer = "";
+          try { socket = await Bun.connect({ unix: path!, socket: { data: (s, data) => { state.buffer += data.toString(); const rows = state.buffer.split("\n"); state.buffer = rows.pop() ?? ""; for (const row of rows) if (row.trim()) this.resolveResponse(row, s); }, close: (s) => { if (state.socket === s) { state.socket = undefined; this.rejectPending(new Error(`Peer ${peer.id} disconnected`), s); state.sshProc?.kill(); try { unlinkSync(state.fwdSocketPath!); } catch {} } }, error: (s, e) => this.rejectPending(e, s), connectError: () => {} } }); break; } catch { await Bun.sleep(40); }
+        }
+        if (!socket) throw new Error(`Peer socket unavailable: ${peer.id}`);
+        state.socket = socket;
+        await this.send("sys.probe", undefined, 2000, (request) => { if (socket!.write(JSON.stringify(request) + "\n") < 0) throw new Error("peer write failed"); }, undefined, undefined, socket);
+        return socket;
+      } catch (error) { lastError = error; state.socket?.end(); state.socket = undefined; state.sshProc?.kill(); state.sshProc = undefined; if (state.fwdSocketPath) try { unlinkSync(state.fwdSocketPath); } catch {} }
+    }
+    throw lastError instanceof Error ? lastError : new Error(`Peer offline: ${peer.id}`);
+  }
+
   private async callLocal<T>(
     method: string, params: unknown, timeoutMs: number,
   ): Promise<T> {
@@ -135,7 +200,7 @@ export class RpcHub {
       if (socket.write(JSON.stringify(request) + "\n") < 0) {
         throw new Error("Local RPC socket is closed");
       }
-    });
+    }, undefined, undefined, socket);
   }
   private send<T>(
     method: string,
@@ -144,6 +209,7 @@ export class RpcHub {
     write: (request: RpcRequest) => void,
     ws?: Bun.ServerWebSocket<PeerData>,
     onClose?: () => void,
+    connKey?: unknown,
   ): Promise<T> {
     const id = this.nextId++;
     const request: RpcRequest = { jsonrpc: "2.0", id, method, params };
@@ -155,7 +221,7 @@ export class RpcHub {
       this.pending.set(id, {
         resolve: (value) => { clearTimeout(timer); resolve(value as T); },
         reject: (error) => { clearTimeout(timer); reject(error); },
-        ws, onClose,
+        ws, onClose, connKey: connKey ?? ws,
       });
       try {
         write(request);
@@ -166,17 +232,17 @@ export class RpcHub {
       }
     });
   }
-  private handleResponse(raw: string): void {
+  private handleResponse(raw: string, connKey?: unknown): void {
     for (const line of raw.split("\n")) {
-      if (line.trim()) this.resolveResponse(line);
+      if (line.trim()) this.resolveResponse(line, connKey);
     }
   }
 
-  private resolveResponse(raw: string): void {
+  private resolveResponse(raw: string, connKey?: unknown): void {
     try {
       const msg = JSON.parse(raw) as RpcResponse;
       const item = this.pending.get(msg.id);
-      if (!item) return;
+      if (!item || (item.connKey !== undefined && item.connKey !== connKey)) return;
       this.pending.delete(msg.id);
       if (msg.error) item.reject(new Error(msg.error.message));
       else item.resolve(msg.result);
@@ -193,22 +259,22 @@ export class RpcHub {
       unix: this.config.localAgentSocket,
       socket: {
         open: (socket) => { this.localSocket = socket; },
-        data: (_socket, data) => {
+        data: (socket, data) => {
           this.localBuffer += data.toString();
           const lines = this.localBuffer.split("\n");
           this.localBuffer = lines.pop() ?? "";
           for (const line of lines) {
-            if (line.trim()) this.resolveResponse(line);
+            if (line.trim()) this.resolveResponse(line, socket);
           }
         },
         close: (socket) => {
           if (this.localSocket === socket) this.localSocket = undefined;
           this.localBuffer = "";
-          this.rejectPending(new Error("Local RPC socket closed"));
+          this.rejectPending(new Error("Local RPC socket closed"), socket);
           this.scheduleReconnect();
         },
         error: (_socket, error) => {
-          this.rejectPending(error);
+          this.rejectPending(error, _socket);
         },
         connectError: (_socket, error) => {
           this.localSocket = undefined;
@@ -237,9 +303,11 @@ export class RpcHub {
     }, 250);
   }
 
-  private rejectPending(error: Error): void {
-    for (const item of this.pending.values()) item.reject(error);
-    this.pending.clear();
+  private rejectPending(error: Error, connKey?: unknown): void {
+    for (const [id, item] of this.pending) {
+      if (connKey !== undefined && item.connKey !== connKey) continue;
+      item.reject(error); this.pending.delete(id);
+    }
   }
 
   handleEdgeUpgrade(
@@ -263,6 +331,8 @@ export class RpcHub {
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    for (const state of this.peerConnections.values()) { state.socket?.end(); state.sshProc?.kill(); if (state.fwdSocketPath) try { unlinkSync(state.fwdSocketPath); } catch {} }
+    this.peerConnections.clear();
     this.localSocket?.end();
     this.localSocket = undefined;
     this.localConnect = undefined;

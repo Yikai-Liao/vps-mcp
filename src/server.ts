@@ -22,29 +22,42 @@ export function createVpsMcpApp(
     const server = new McpServer({ name: "vps-mcp", version: "1.0.0" });
     server.tool(
     "codemode",
-    [
-      "Run JavaScript with vps.targets(): Promise<Target[]> and vps.target(name): Target.",
-      "Target: agents(), skills(), skill(name), read(path), image(path), grep(pattern),",
-      "find(path), write(path, content), edit(path, oldText, newText),",
-      "write(path, content), edit(path, oldText, newText), exec(command), spawn(command),",
-      "worktree.ensure(branch), worktree.remove(branch).",
-      "t.exec resolves even for nonzero exitCode.",
-      "t.read uses 1-based offset/limit. Script timeout is capped at 20 seconds.",
-      "vps.jobs: list(), wait(id, untilPattern?), logs(id, byteOffset, byteLimit), spawn(...),",
-      "cancel(id). untilPattern is a JavaScript regular expression.",
-      "vps.pi: models(), list(), status(), wait(id), subagent(...), spawn(...), send(...),",
-      "steer(...), followUp(...), configure(...), permit(...), stop(...).",
-      "vps.pi.spawn returns top-level id; vps.pi.wait returns agents.",
-    ].join("\n"),
-    { code: z.string(), timeout_ms: z.number().optional() },
+    `Async JavaScript body; return a result. inputs is frozen. t = vps.target(target ?? "local", {cwd}).
+Runs on the hub in Bun's Node-compatible runtime; Buffer, fetch and await import("node:fs/promises") are available. Node fs and fetch always run on the hub; use t.* for remote nodes. This is not a security sandbox.
+type Cwd = {cwd?: string}; type Cmd = string | string[];
+type Run = Cwd & {env?: Record<string,string>, stdin?: string, timeoutSec?: number, heavy?: boolean};
+type Job = {id:string, target:string, cwd:string, cmd:string, status:string, pid:number, exitCode:number|null, startedAt:number, elapsedMs:number};
+type Target = {
+ read(path:string, opts?:Cwd & {offset?:number,limit?:number}):Promise<{path:string,content:string,fromLine:number,toLine:number,totalLines:number,sha256:string,truncated:boolean}>;
+ image(path:string, opts?:Cwd):Promise<{attached:boolean,index:number,path:string,mimeType:string,bytes:number}>;
+ write(path:string, content:string, opts?:Cwd & {expectedSha256?:string}):Promise<{path:string,bytes:number,sha256:string}>;
+ edit(path:string, oldText:string, newText:string, opts?:Cwd & {expectedSha256?:string}):Promise<{path:string,editsApplied:number,sha256:string}>;
+ edit(path:string, edits:{oldText:string,newText:string}[], opts?:Cwd & {expectedSha256?:string}):Promise<{path:string,editsApplied:number,sha256:string}>;
+ grep(pattern:string,path?:string|Cwd & {glob?:string,limit?:number},opts?:Cwd & {glob?:string,limit?:number}):Promise<string>;
+ find(glob:string,path?:string|Cwd & {includeHidden?:boolean,respectGitignore?:boolean,limit?:number},opts?:Cwd & {includeHidden?:boolean,respectGitignore?:boolean,limit?:number}):Promise<string[]>;
+ exec(cmd:Cmd,opts?:Run):Promise<{exitCode:number,stdout:string,stderr:string,durationMs:number,timedOut:boolean}>;
+ run(cmd:Cmd,opts?:Cwd & {env?:Record<string,string>,stdin?:string,timeoutSec?:number,tailLines?:number}):Promise<unknown>;
+ spawn(cmd:Cmd,opts?:Cwd & {env?:Record<string,string>,stdin?:string,key?:string,heavy?:boolean,worktree?:{repo:string,lane:string,baseRef?:string}}):Promise<Job>;
+ agents(cwd?:string):Promise<unknown>; skills(cwd?:string):Promise<unknown>; skill(name:string,relPath?:string,cwd?:string):Promise<unknown>; pi:typeof vps.pi;
+ worktree:{ensure(repo:string,lane:string,baseRef?:string):Promise<unknown>,remove(repo:string,lane:string):Promise<unknown>};
+};
+vps.target(name?:string,defaults?:Cwd):Target; vps.targets():Promise<unknown[]>;
+vps.jobs.list(opts?:{target?:string,status?:"running"|"all",limit?:number,tailLines?:number}):Promise<Job[]>;
+vps.jobs.get(id:string,opts?:{target?:string,tailLines?:number}):Promise<Job>;
+vps.jobs.wait(ids:string|string[],opts?:{target?:string,untilPattern?:string,timeoutSec?:number,mode?:"any"|"all",tailLines?:number}):Promise<{done:boolean,waitExpired:boolean,matched:boolean,matchedJobId:string,matchedLine:string,elapsedMs:number,jobs:Job[]}>;
+vps.jobs.logs(id:string,opts?:{target?:string,offset?:number,limit?:number}):Promise<{id:string,text:string,totalBytes:number,nextOffset:number}>;
+vps.jobs.cancel(id:string,opts?:{target?:string}):Promise<Job>; vps.jobs.spawn(target:string,cmd:Cmd,opts?:object):Promise<Job> (legacy; prefer t.spawn).
+vps.help("pi") returns Pi agent API signatures; vps.pi and t.pi expose those methods.
+read lines are 1-based. exec timeoutSec is 1..18; use spawn for longer tasks. grep limit is per file; output is capped at 100 lines and 300 characters per line. find returns relative paths, excludes .git, respects ignore files, and requires an explicit limit if over 200 matches. run defaults to 30 seconds; set timeout_ms above run timeoutSec. exec stdout/stderr are each limited to 24 KiB with head and tail retained. Output defaults to 24 KiB; max_output_bytes can increase it up to the configured cap. cwd defaults to target defaultCwd, not the client workspace. Filter large results before returning. Timed-out remote calls may continue.`,
+    { code: z.string(), inputs: z.record(z.string(), z.unknown()).optional(), target: z.string().optional(), cwd: z.string().optional(), timeout_ms: z.number().optional(), max_output_bytes: z.number().int().min(1024).optional() },
     {
-      readOnlyHint: true,
+      readOnlyHint: false,
       idempotentHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       openWorldHint: false,
     },
-    async ({ code, timeout_ms }) => {
-      const result = await runner.run(code, { timeoutMs: timeout_ms }) as {
+    async ({ code, inputs, target, cwd, timeout_ms, max_output_bytes }) => {
+      const result = await runner.run(code, { inputs, target, cwd, timeoutMs: timeout_ms, maxOutputBytes: max_output_bytes }) as {
         ok: boolean;
         durationMs: number;
         error?: string;

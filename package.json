@@ -9,7 +9,8 @@
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "budget": "bun run scripts/check-budget.ts",
-    "build": "mkdir -p dist && TMPDIR=/root/code/vps-mcp-next-tmp bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=/root/code/vps-mcp-next-tmp bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && (cd agent && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/fleet-agent .)"
+    "build": "mkdir -p dist && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && (cd agent && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/fleet-agent .)",
+    "build:bin": "mkdir -p dist && bun build --compile --minify --bytecode src/server.ts --outfile dist/vps-mcp-bin"
   },
   "dependencies": {
     "@getpaseo/client": "0.21.2",

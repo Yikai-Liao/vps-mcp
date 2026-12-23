@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { sha256Hex } from "../src/config.ts";
 import { createVpsMcpApp } from "../src/server.ts";
 import type { AppConfig } from "../src/config.ts";
 
-const root = "/root/code/vps-mcp-next-tmp";
+const root = join(tmpdir(), "vps-mcp-next-tmp");
 let dir: string;
 let workspace: string;
 let child: ReturnType<typeof Bun.spawn>;
@@ -57,18 +58,18 @@ afterAll(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
-async function callRaw(code: string) {
+async function callRaw(code: string, maxOutputBytes?: number) {
   const response = await fetch(`http://127.0.0.1:${http.port}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "codemode", arguments: { code } } }),
+      params: { name: "codemode", arguments: { code, max_output_bytes: maxOutputBytes } } }),
   });
   return await response.json() as any;
 }
 
-async function call(code: string) {
-  const body = await callRaw(code);
+async function call(code: string, maxOutputBytes?: number) {
+  const body = await callRaw(code, maxOutputBytes);
   return {
     ok: !body.result.isError,
     error: body.result.isError ? body.result.content[0].text as string : undefined,
@@ -156,6 +157,130 @@ describe("real agent codemode RPC", () => {
     if (!result.ok) throw new Error(result.error);
     expect(result.output).toContain("gamma");
     expect(result.output).toContain("sub/nested.txt");
+  });
+
+  test("codemode validates options, supports recursive find and separates logs", async () => {
+    await mkdir(join(workspace, "deep/a/b"), { recursive: true });
+    await mkdir(join(workspace, ".git/objects"), { recursive: true });
+    await Bun.write(join(workspace, "deep/a/b/example.py"), "hello\nworld");
+    await Bun.write(join(workspace, ".git/objects/hidden.py"), "hidden");
+    const result = await call(`
+      const target = vps.target("local", {cwd: ${JSON.stringify(workspace)}});
+      const found = await target.find("**/*.py", ".", {includeHidden:true, respectGitignore:false});
+      let error;
+      try { await target.read("deep/a/b/example.py", {startLine: 2}); } catch (e) { error = e.message; }
+      console.log("diagnostic");
+      return {found, error, keys: Object.keys(target)};
+    `);
+    expect(result.ok).toBe(true);
+    const parsed = JSON.parse(result.output);
+    expect(parsed.logs).toEqual(["diagnostic"]);
+    expect(parsed.result.found).toContain("deep/a/b/example.py");
+    expect(parsed.result.found).not.toContain(".git/objects/hidden.py");
+    expect(parsed.result.error).toContain('unknown option "startLine"');
+    expect(parsed.result.keys).toContain("read");
+  });
+
+  test("reports the source line for a syntax error", async () => {
+    const result = await call("const x = 1;\nconst y = ;\nreturn x;");
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("line 2");
+  });
+
+  test("grep errors, cwd option types, and execution timeout are explicit", async () => {
+    const result = await call(`
+      const target = vps.target("local", {cwd: ${JSON.stringify(workspace)}});
+      const errors = [];
+      for (const action of [() => target.grep("[", "."), () => target.exec("true", 123), () => target.exec("true", {timeoutSec: 60})]) {
+        try { await action(); } catch (error) { errors.push(error.message); }
+      }
+      return errors;
+    `);
+    expect(result.ok).toBe(true);
+    const errors = JSON.parse(result.output);
+    expect(errors).toHaveLength(3);
+    expect(errors[1]).toContain("options must be an object");
+    expect(errors[2]).toContain("1 to 18");
+  });
+
+  test("read truncates on line boundaries", async () => {
+    const line = "中".repeat(12000);
+    await Bun.write(join(workspace, "utf8-lines.txt"), `${line}\n${line}\nend`);
+    const result = await call(`return await t.read("utf8-lines.txt");`, 120000);
+    const parsed = JSON.parse(result.output);
+    expect(parsed.content).toBe(line);
+    expect(parsed.toLine).toBe(1);
+    expect(parsed.truncated).toBe(true);
+  });
+
+  test("bound cwd applies to agents and skills discovery", async () => {
+    const folder = join(workspace, "bound");
+    await mkdir(join(folder, ".agents", "skills", "sample"), {recursive: true});
+    await Bun.write(join(folder, "AGENTS.md"), "BOUND_CWD_TEST");
+    await Bun.write(join(folder, ".agents", "skills", "sample", "SKILL.md"), "---\nname: sample\ndescription: sample\n---\n");
+    const result = await call(`const target = vps.target("local", {cwd: ${JSON.stringify(folder)}}); return {agents:await target.agents(), skills:await target.skills(), skill:await target.skill("sample")};`);
+    expect(result.ok).toBe(true);
+    expect(result.output).toContain("BOUND_CWD_TEST");
+    expect(result.output).toContain("sample");
+  });
+
+  test("search optional path and ignore rules", async () => {
+    const folder = join(workspace, "search-ignore");
+    await mkdir(folder, {recursive:true});
+    Bun.spawnSync(["git", "init", "-q", folder]);
+    await Bun.write(join(folder, ".gitignore"), "ignored.txt\n");
+    await Bun.write(join(folder, ".hidden"), "needle");
+    await Bun.write(join(folder, "ignored.txt"), "needle");
+    await Bun.write(join(folder, "visible.py"), "needle\nneedle");
+    const result = await call(`const q=vps.target("local",{cwd:${JSON.stringify(folder)}}); return {find:await q.find("*",{limit:2}),grep:await q.grep("needle",{glob:"*.py",limit:1})};`);
+    expect(result.ok).toBe(true);
+    const parsed=JSON.parse(result.output);
+    expect(parsed.find).toEqual(["visible.py"]);
+    expect(parsed.grep).toBe("visible.py:1:needle");
+  });
+
+  test("job target and elapsed duration remain stable", async () => {
+    const result = await call(`const j=await t.spawn(["sh","-c","echo ok"]); await vps.jobs.wait(j.id,{timeoutSec:3}); const a=await vps.jobs.get(j.id); await new Promise(r=>setTimeout(r,1100)); const b=await vps.jobs.get(j.id); return {a,b};`);
+    expect(result.ok).toBe(true);
+    const {a,b}=JSON.parse(result.output);
+    expect(a.target).toBe("local");
+    expect(b.elapsedMs).toBe(a.elapsedMs);
+    expect(b.startedAt).toBeGreaterThan(0);
+  });
+
+  test("frozen inputs reject mutation", async () => {
+    const result=await call(`inputs.foo = "x";`);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("TypeError");
+  });
+
+  test("bounded JSON output and long-running task helper", async () => {
+    const oversized = await call(`return {data: "中".repeat(20000)};`);
+    const summary = JSON.parse(oversized.output);
+    expect(summary.truncated).toBe(true);
+    expect(summary.originalBytes).toBeGreaterThan(24576);
+    expect(summary.fields[0].key).toBe("data");
+    const run = await call(`return await t.run(["sh", "-c", "printf READY; sleep 2"], {timeoutSec:1});`);
+    expect(run.ok).toBe(true);
+    const job=JSON.parse(run.output);
+    expect(job.waitExpired).toBe(true);
+    expect(job.jobId).toBeTruthy();
+    await call(`await vps.jobs.cancel(${JSON.stringify(job.jobId)});`);
+    const help = await call(`return vps.help("pi");`);
+    expect(help.output).toContain("vps.pi.list");
+  });
+
+  test("reports runtime source line", async () => {
+    const result = await call("const x = 1;\nthrow new Error('runtime probe');\nreturn x;");
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("line 2");
+  });
+
+  test("jobs.wait rejects unknown options before waiting", async () => {
+    const result = await call(`await vps.jobs.wait("unknown", {timeoutMs: 5});`);
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('unknown option "timeoutMs"');
+    expect(result.error).toContain("timeoutSec");
   });
 
   test("worktree ensure and remove", async () => {

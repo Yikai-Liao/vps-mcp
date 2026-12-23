@@ -6,7 +6,7 @@ test("PiSupervisor reads models and agents from the local Paseo daemon", async (
   const config = loadConfig({
     PASEO_ENDPOINT: "http://127.0.0.1:6767",
     VPS_MCP_ADMIN_SECRET: "live-test-secret",
-    VPS_DEFAULT_CWD: "/root/code/vps-mcp-next",
+    VPS_DEFAULT_CWD: process.cwd(),
   });
   const supervisor = new PiSupervisor(config);
   try {

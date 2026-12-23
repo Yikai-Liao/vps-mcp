@@ -39,20 +39,25 @@ func serve(c net.Conn) {
 	defer c.Close()
 	s := bufio.NewScanner(c)
 	s.Buffer(make([]byte, 4096), 8<<20)
+	var writeMu sync.Mutex
 	for s.Scan() {
-		var req, res RpcFrame
+		var req RpcFrame
 		if json.Unmarshal(s.Bytes(), &req) != nil {
 			continue
 		}
-		v, err := dispatch(req.Method, req.Params)
-		res.JSONRPC, res.ID = "2.0", req.ID
-		if err != nil {
-			res.Error = &RpcError{Code: -32000, Message: err.Error()}
-		} else {
-			res.Result, _ = json.Marshal(v)
-		}
-		b, _ := json.Marshal(res)
-		_, _ = c.Write(append(b, '\n'))
+		go func(req RpcFrame) {
+			v, err := dispatch(req.Method, req.Params)
+			res := RpcFrame{JSONRPC: "2.0", ID: req.ID}
+			if err != nil {
+				res.Error = &RpcError{Code: -32000, Message: err.Error()}
+			} else {
+				res.Result, _ = json.Marshal(v)
+			}
+			b, _ := json.Marshal(res)
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_, _ = c.Write(append(b, '\n'))
+		}(req)
 	}
 }
 
@@ -202,6 +207,27 @@ func edge(ctx context.Context, url, node, token string) {
 	workers.Wait()
 }
 
+func serveSocket(ctx context.Context, path string) error {
+	_ = os.Remove(path)
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	_ = os.Chmod(path, 0600)
+	go func() { <-ctx.Done(); _ = l.Close() }()
+	for {
+		c, e := l.Accept()
+		if e != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		go serve(c)
+	}
+}
+
 func main() {
 	socket := flag.String("socket", "", "")
 	hub := flag.String("hub", "", "")
@@ -230,6 +256,9 @@ func main() {
 	if *hub == "" {
 		*hub = os.Getenv("FLEET_HUB_WS")
 	}
+	if *socket == "" {
+		*socket = os.Getenv("VPS_AGENT_SOCKET")
+	}
 	if *node == "" {
 		*node = os.Getenv("NODE_ID")
 	}
@@ -247,26 +276,25 @@ func main() {
 		supervise(exe, filepath.Join(configDir, "agent.lock"), append([]string(nil), os.Args[1:]...))
 		return
 	}
-	if *hub != "" || os.Getenv("FLEET_UPLINKS") != "" {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		edge(ctx, *hub, *node, *token)
-		return
-	}
-	if *socket == "" {
+	if *hub == "" && os.Getenv("FLEET_UPLINKS") == "" && *socket == "" {
 		fmt.Fprintln(os.Stderr, "--socket or --hub required")
 		os.Exit(2)
 	}
-	_ = os.Remove(*socket)
-	l, e := net.Listen("unix", *socket)
-	if e != nil {
-		panic(e)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var workers sync.WaitGroup
+	if *socket != "" {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			if err := serveSocket(ctx, *socket); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+			}
+		}()
 	}
-	defer l.Close()
-	_ = os.Chmod(*socket, 0600)
-	for {
-		if c, e := l.Accept(); e == nil {
-			go serve(c)
-		}
+	if *hub != "" || os.Getenv("FLEET_UPLINKS") != "" {
+		workers.Add(1)
+		go func() { defer workers.Done(); edge(ctx, *hub, *node, *token) }()
 	}
+	workers.Wait()
 }

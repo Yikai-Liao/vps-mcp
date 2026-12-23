@@ -148,13 +148,17 @@ export class OAuthProvider {
       scope = code.scope;
     } else if (grant === "refresh_token") {
       const refresh = this.db.query("SELECT * FROM oauth_tokens WHERE token_hash = ? " +
-        "AND client_id = ? AND kind = 'refresh' AND revoked = 0").get(hash, client) as
-        { expires_at: number; scope: string } | null;
-      if (!refresh || refresh.expires_at < nowSeconds()) {
+        "AND client_id = ? AND kind = 'refresh'").get(hash, client) as
+        { expires_at: number; scope: string; revoked: number; revoked_at: number | null } | null;
+      const now = nowSeconds(), grace = this.config.refreshGraceSec ?? 300;
+      if (!refresh || refresh.expires_at < now ||
+        (refresh.revoked && (refresh.revoked_at == null || refresh.revoked_at + grace < now))) {
         return json({ error: "invalid_grant" }, 400);
       }
-      this.db.query("UPDATE oauth_tokens SET revoked = 1, revoked_at = ? WHERE token_hash = ?")
-        .run(nowSeconds(), hash);
+      if (!refresh.revoked) {
+        this.db.query("UPDATE oauth_tokens SET revoked = 1, revoked_at = ? WHERE token_hash = ?")
+          .run(now, hash);
+      }
       scope = refresh.scope;
     } else return json({ error: "unsupported_grant_type" }, 400);
 
@@ -162,8 +166,11 @@ export class OAuthProvider {
     const refresh = token();
     const insert = this.db.query("INSERT INTO oauth_tokens " +
       "(token_hash, kind, client_id, scope, expires_at) VALUES (?, ?, ?, ?, ?)");
-    insert.run(sha256Hex(access), "access", client, scope, nowSeconds() + 3600);
-    insert.run(sha256Hex(refresh), "refresh", client, scope, nowSeconds() + 2592000);
+    const now = nowSeconds();
+    const accessTtl = this.config.accessTokenTtlSec ?? 2_592_000;
+    const refreshTtl = this.config.refreshTokenTtlSec ?? 31_536_000;
+    insert.run(sha256Hex(access), "access", client, scope, now + accessTtl);
+    insert.run(sha256Hex(refresh), "refresh", client, scope, now + refreshTtl);
     return json({ access_token: access, refresh_token: refresh, token_type: "Bearer",
       expires_in: 3600, scope });
   }

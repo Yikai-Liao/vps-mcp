@@ -1,18 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { loadConfig } from "../src/config.ts";
 import { createLlmGuardHandler } from "../src/llm-guard.ts";
 import { createFleetHubApp } from "../src/enroll.ts";
 import { createVpsMcpApp } from "../src/server.ts";
 import { CodeModeRunner } from "../src/runner.ts";
 
-mkdirSync("/root/code/vps-mcp-next-tmp", { recursive: true });
+const testRoot = join(tmpdir(), "vps-mcp-next-tmp");
+mkdirSync(testRoot, { recursive: true });
 
 const config = loadConfig({
   VPS_MCP_AUTH_MODE: "none",
-  VPS_MCP_DATA_DIR: "/root/code/vps-mcp-next-tmp/e2e-data",
-  VPS_DEFAULT_CWD: "/root/code/vps-mcp-next",
+  VPS_MCP_DATA_DIR: join(testRoot, "e2e-data"),
+  VPS_DEFAULT_CWD: process.cwd(),
 });
 
 describe("behavioral integration", () => {
@@ -67,7 +69,7 @@ describe("behavioral integration", () => {
   });
 
   test("MCP app proxies enrollment and fleet UI but handles fleet websocket locally", async () => {
-    const dataDir = mkdtempSync("/root/code/vps-mcp-next-tmp/proxy-");
+    const dataDir = mkdtempSync(join(testRoot, "proxy-"));
     const fleetConfig = { ...config, dataDir, adminSecret: "test-admin-secret" };
     const fleet = Bun.serve({
       hostname: "127.0.0.1",
@@ -138,7 +140,7 @@ describe("behavioral integration", () => {
   });
 
   test("enroll.sh downloads, claims, configures, and stores credentials securely", async () => {
-    const root = mkdtempSync("/root/code/vps-mcp-next-tmp/enroll-");
+    const root = mkdtempSync(join(testRoot, "enroll-"));
     const home = join(root, "home");
     const dataDir = join(root, "data");
     const depsDir = join(dataDir, "deps");
@@ -169,23 +171,23 @@ describe("behavioral integration", () => {
         body: JSON.stringify({ tier: "trusted" }),
       });
       const { token } = await tokenResponse.json() as { token: string };
-      const process = Bun.spawn(["/bin/sh", "scripts/enroll.sh"], {
-        cwd: "/root/code/vps-mcp-next",
+      const enrollProcess = Bun.spawn(["/bin/sh", "scripts/enroll.sh"], {
+        cwd: globalThis.process.cwd(),
         env: {
           ...globalThis.process.env,
           HOME: home,
           FLEET_URL: "http://127.0.0.1:" + fleet.port,
           FLEET_ENROLLMENT_TOKEN: token,
-          TMPDIR: "/root/code/vps-mcp-next-tmp",
+          TMPDIR: tmpdir(),
           PATH: binDir,
         },
         stdout: "pipe",
         stderr: "pipe",
       });
       const [exitCode, stdout, stderr] = await Promise.all([
-        process.exited,
-        new Response(process.stdout).text(),
-        new Response(process.stderr).text(),
+        enrollProcess.exited,
+        new Response(enrollProcess.stdout).text(),
+        new Response(enrollProcess.stderr).text(),
       ]);
       expect(exitCode, stderr || stdout).toBe(0);
       const configDir = join(home, ".config/vps-fleet");
@@ -207,7 +209,7 @@ describe("behavioral integration", () => {
   });
 
   test("browser login, Mihomo Clash subscription hosting, and /fleet/llm/v1 proxy", async () => {
-    const dataDir = mkdtempSync("/root/code/vps-mcp-next-tmp/console-");
+    const dataDir = mkdtempSync(join(testRoot, "console-"));
     const upstream = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       fetch: (req) => Response.json({ url: new URL(req.url).pathname, auth: req.headers.get("authorization") }),

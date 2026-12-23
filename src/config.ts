@@ -2,6 +2,12 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+export interface PeerConfig {
+  readonly id: string; readonly sshHosts: readonly string[]; readonly remoteSocket: string;
+  readonly defaultCwd?: string; readonly heavyBuildCmd?: string; readonly tier?: "trusted" | "shared";
+  readonly hostname?: string;
+  readonly localSocket?: string;
+}
 export interface AppConfig {
   readonly host: string; readonly mcpHosts: readonly string[]; readonly port: number;
   readonly fleetHost: string; readonly fleetPort: number;
@@ -12,6 +18,10 @@ export interface AppConfig {
   readonly extraRedirectOrigins: readonly string[]; readonly paseoEndpoint: string;
   readonly cliproxyEndpoint: string; readonly cliproxyMgmtSecret: string;
   readonly cliproxyApiKey?: string; readonly maxOutputChars: number;
+  readonly localNodeId?: string; readonly localAliases?: readonly string[];
+  readonly defaultTimeoutMs?: number; readonly maxTimeoutMs?: number;
+  readonly accessTokenTtlSec?: number; readonly refreshTokenTtlSec?: number;
+  readonly refreshGraceSec?: number; readonly peersFile?: string; readonly peers?: readonly PeerConfig[];
 }
 
 const splitCsv = (raw?: string): string[] =>
@@ -26,6 +36,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("VPS_MCP_ADMIN_SECRET (>=12 chars) is required when authMode=oauth");
   }
   const meshHosts = splitCsv(env.VPS_MCP_MESH_HOST);
+  let peers: PeerConfig[] = [];
+  const peersFile = env.VPS_MCP_PEERS_FILE?.trim() || undefined;
+  if (peersFile) {
+    try {
+      const raw = JSON.parse(readFileSync(peersFile, "utf8")) as { peers?: PeerConfig[] };
+      peers = (raw.peers ?? []).filter((peer) => peer?.id && peer.remoteSocket);
+    } catch {}
+  }
   const host = env.VPS_MCP_HOST?.trim() || "127.0.0.1";
   let cliproxyApiKey = env.VPS_MCP_CLIPROXY_API_KEY?.trim() || "";
   if (!cliproxyApiKey) {
@@ -57,6 +75,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     cliproxyMgmtSecret: env.CLIPROXY_MGMT_SECRET?.trim() ?? "",
     cliproxyApiKey,
     maxOutputChars: Number(env.VPS_MCP_MAX_OUTPUT_CHARS || 120_000),
+    localNodeId: env.VPS_MCP_LOCAL_NODE_ID?.trim() || "local",
+    localAliases: splitCsv(env.VPS_MCP_LOCAL_ALIASES),
+    defaultTimeoutMs: Number(env.VPS_MCP_DEFAULT_TIMEOUT_MS || 30_000),
+    maxTimeoutMs: Number(env.VPS_MCP_MAX_TIMEOUT_MS || 120_000),
+    accessTokenTtlSec: Number(env.VPS_MCP_ACCESS_TOKEN_TTL_SEC || 2_592_000),
+    refreshTokenTtlSec: Number(env.VPS_MCP_REFRESH_TOKEN_TTL_SEC || 31_536_000),
+    refreshGraceSec: Number(env.VPS_MCP_REFRESH_GRACE_SEC || 300),
+    peersFile, peers,
   };
 }
 

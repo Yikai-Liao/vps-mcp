@@ -1,13 +1,18 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"github.com/bmatcuk/doublestar/v4"
 )
 
 func params(p json.RawMessage) map[string]any {
@@ -38,11 +43,39 @@ func num(v any, d int) int {
 	return d
 }
 
+var fsLocks sync.Map
+
+func pathLock(path string) *sync.Mutex {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		resolved = filepath.Clean(path)
+	}
+	value, _ := fsLocks.LoadOrStore(resolved, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+func contentHash(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+func expectedMatches(m map[string]any, b []byte) error {
+	if expected := str(m, "expectedSha256"); expected != "" && !strings.EqualFold(expected, contentHash(b)) {
+		return fmt.Errorf("sha256 conflict: expected %s, current %s", expected, contentHash(b))
+	}
+	return nil
+}
+
 func filesystem(method string, p json.RawMessage) (any, error) {
 	m := params(p)
 	path := rootPath(m, "path")
 	switch method {
 	case "fs.write":
+		lock := pathLock(path)
+		lock.Lock()
+		defer lock.Unlock()
+		old, readErr := os.ReadFile(path)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return nil, readErr
+		}
+		if err := expectedMatches(m, old); err != nil {
+			return nil, err
+		}
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return nil, err
 		}
@@ -62,7 +95,7 @@ func filesystem(method string, p json.RawMessage) (any, error) {
 		if err = os.Rename(f.Name(), path); err != nil {
 			return nil, err
 		}
-		return map[string]any{"path": path, "bytes": n}, nil
+		return map[string]any{"path": path, "bytes": n, "sha256": contentHash([]byte(str(m, "content")))}, nil
 	case "fs.read", "fs.image":
 		b, err := os.ReadFile(path)
 		if err != nil {
@@ -97,17 +130,31 @@ func filesystem(method string, p json.RawMessage) (any, error) {
 		if end > len(lines) {
 			end = len(lines)
 		}
-		content := ""
-		if off <= len(lines) {
-			content = strings.Join(lines[off-1:end], "\n")
+		selected := make([]string, 0, end-off+1)
+		size := 0
+		for index := off - 1; index < end; index++ {
+			lineSize := len(lines[index])
+			if len(selected) > 0 {
+				lineSize++
+			}
+			if size+lineSize > 50000 {
+				if len(selected) == 0 {
+					return nil, fmt.Errorf("line %d exceeds 50000 bytes; use exec for byte-range access", off)
+				}
+				break
+			}
+			selected = append(selected, lines[index])
+			size += lineSize
 		}
-		truncated := len(content) > 50000 || end < len(lines)
-		if len(content) > 50000 {
-			content = content[:50000]
-		}
-		return map[string]any{"path": path, "content": content, "totalLines": len(lines),
+		end = off + len(selected) - 1
+		content := strings.Join(selected, "\n")
+		truncated := end < len(lines)
+		return map[string]any{"path": path, "content": content, "sha256": contentHash(b), "totalLines": len(lines),
 			"fromLine": off, "toLine": end, "truncated": truncated}, nil
 	case "fs.edit":
+		lock := pathLock(path)
+		lock.Lock()
+		defer lock.Unlock()
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
@@ -132,42 +179,118 @@ func filesystem(method string, p json.RawMessage) (any, error) {
 			}
 			s = strings.Replace(s, edit.Old, edit.New, 1)
 		}
-		if err = os.WriteFile(path, []byte(s), 0644); err != nil {
+		if err := expectedMatches(m, b); err != nil {
 			return nil, err
 		}
-		return map[string]any{"path": path, "editsApplied": len(edits)}, nil
+		info, _ := os.Stat(path)
+		mode := os.FileMode(0644)
+		if info != nil {
+			mode = info.Mode().Perm()
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(path), ".edit-*")
+		if err != nil {
+			return nil, err
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if err = tmp.Chmod(mode); err == nil {
+			_, err = tmp.WriteString(s)
+		}
+		if err == nil {
+			err = tmp.Sync()
+		}
+		if closeErr := tmp.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = os.Rename(tmpName, path); err != nil {
+			return nil, err
+		}
+		return map[string]any{"path": path, "editsApplied": len(edits), "sha256": contentHash([]byte(s))}, nil
 	case "fs.grep":
-		args := []string{"--no-heading", "--line-number", "--color", "never", str(m, "pattern")}
+		args := []string{"--no-heading", "--line-number", "--color", "never"}
+		if glob := str(m, "glob"); glob != "" {
+			args = append(args, "--glob", glob)
+		}
+		if limit := num(m["limit"], 0); limit > 0 {
+			args = append(args, "--max-count", fmt.Sprint(limit))
+		}
+		args = append(args, "-e", str(m, "pattern"), "--")
 		target := str(m, "path")
 		if target != "" {
-			args = append(args, rootPath(m, "path"))
+			args = append(args, target)
 		}
 		cmd := exec.Command("rg", args...)
 		cmd.Dir = rootPath(m, "cwd")
 		out, err := cmd.Output()
-		if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
 			return "", nil
 		}
-		return strings.TrimSuffix(string(out), "\n"), nil
+		if err != nil {
+			if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+				return nil, fmt.Errorf("rg: %s", strings.TrimSpace(string(exit.Stderr)))
+			}
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+		truncated := len(lines) > 100
+		if truncated {
+			lines = lines[:100]
+		}
+		for i, line := range lines {
+			runes := []rune(line)
+			if len(runes) > 300 {
+				lines[i] = string(runes[:300]) + "… [line truncated]"
+			}
+		}
+		if truncated {
+			lines = append(lines, "[TRUNCATED: more than 100 matching lines; narrow the search]")
+		}
+		return strings.Join(lines, "\n"), nil
 	case "fs.find":
 		base := path
 		if str(m, "path") == "" {
 			base = rootPath(m, "cwd")
 		}
-		var out []string
-		err := filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
-			if err == nil && !info.IsDir() {
-				rel, _ := filepath.Rel(base, p)
-				glob := str(m, "glob")
-				baseMatch, _ := filepath.Match(glob, filepath.Base(rel))
-				pathMatch, _ := filepath.Match(glob, rel)
-				if baseMatch || pathMatch {
-					out = append(out, rel)
-				}
+		args := []string{"--files", "--glob", "!.git", "--glob", "!.git/**"}
+		if m["includeHidden"] == true {
+			args = append(args, "--hidden")
+		}
+		if m["respectGitignore"] == false {
+			args = append(args, "--no-ignore")
+		}
+		cmd := exec.Command("rg", args...)
+		cmd.Dir = base
+		out, err := cmd.Output()
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+			return "", nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		glob := str(m, "glob")
+		if glob == "" {
+			glob = "**"
+		}
+		if _, err := doublestar.Match(glob, ""); err != nil {
+			return nil, err
+		}
+		var matches []string
+		for _, name := range strings.Split(strings.TrimSuffix(string(out), "\n"), "\n") {
+			if name == "" {
+				continue
 			}
-			return err
-		})
-		return strings.Join(out, "\n"), err
+			candidate := name
+			if !strings.Contains(glob, "/") {
+				candidate = filepath.Base(name)
+			}
+			if ok, _ := doublestar.Match(glob, candidate); ok {
+				matches = append(matches, name)
+			}
+		}
+		return strings.Join(matches, "\n"), nil
 	case "fs.agents":
 		return agents(rootPath(m, "cwd"))
 	case "fs.skills":

@@ -3,8 +3,10 @@ import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { mkdtemp, readFile, readdir } from "node:fs/promises";
-mkdirSync("/root/code/vps-mcp-next-tmp", { recursive: true });
+const testRoot = join(tmpdir(), "vps-mcp-next-tmp");
+mkdirSync(testRoot, { recursive: true });
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { loadConfig } from "../src/config.ts";
 import { createVpsMcpApp } from "../src/server.ts";
 import { PiSupervisor } from "../src/pi.ts";
@@ -12,13 +14,13 @@ import { createFleetHubApp, verifyNodeGatewayKey } from "../src/enroll.ts";
 
 const base = loadConfig({
   VPS_MCP_ADMIN_SECRET: "test-admin-secret",
-  VPS_MCP_DATA_DIR: "/root/code/vps-mcp-next-tmp/test-data",
-  VPS_DEFAULT_CWD: "/root/code/vps-mcp-next",
+  VPS_MCP_DATA_DIR: join(testRoot, "test-data"),
+  VPS_DEFAULT_CWD: process.cwd(),
 });
 
 describe("OAuth 2.1 PKCE", () => {
   test("registers, authorizes, exchanges and authenticates MCP requests", async () => {
-    const dir = await mkdtemp("/root/code/vps-mcp-next-tmp/oauth-");
+    const dir = await mkdtemp(join(testRoot, "oauth-"));
     const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
     const port = probe.port;
     probe.stop(true);
@@ -78,7 +80,7 @@ describe("OAuth 2.1 PKCE", () => {
 
 
 test("accepts production OAuth database rows without reauthorization", async () => {
-  const dir = await mkdtemp("/root/code/vps-mcp-next-tmp/oauth-legacy-");
+  const dir = await mkdtemp(join(testRoot, "oauth-legacy-"));
   const clientId = "existing-client";
   const access = "existing-access-token";
   const refresh = "existing-refresh-token";
@@ -164,7 +166,7 @@ describe("PiSupervisor", () => {
 
 describe("Fleet control plane", () => {
   test("claims and revokes node manifests", async () => {
-    const dir = await mkdtemp("/root/code/vps-mcp-next-tmp/fleet-");
+    const dir = await mkdtemp(join(testRoot, "fleet-"));
     const proxyMethods: string[] = [];
     const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0,
       fetch: (request) => {

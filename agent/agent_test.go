@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -75,6 +76,70 @@ func TestAgentChild(t *testing.T) {
 	}
 	serve(c)
 }
+func TestListJobsLimitsBeforeReturning(t *testing.T) {
+	oldJobsDir := jobsDir
+	jobsDir = t.TempDir()
+	t.Cleanup(func() { jobsDir = oldJobsDir })
+	for i := 0; i < 25; i++ {
+		id := fmt.Sprintf("%04d", i)
+		if err := os.MkdirAll(jobDir(id), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomic(filepath.Join(jobDir(id), "meta.json"), JobMeta{ID: id, CreatedAt: int64(i + 1), Cmd: strings.Repeat("x", 200)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomic(filepath.Join(jobDir(id), "exit.json"), JobExit{Status: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	value, err := listJobs(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := value.([]any)
+	if len(rows) != 20 || rows[0].(map[string]any)["id"] != "0024" {
+		t.Fatalf("unexpected jobs: %v", rows)
+	}
+	if len(rows[0].(map[string]any)["cmd"].(string)) >= 200 {
+		t.Fatal("command was not summarized")
+	}
+}
+
+func TestSocketDispatchConcurrent(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	go serve(server)
+	if err := client.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	requests := []map[string]any{
+		{"jsonrpc": "2.0", "id": 1, "method": "proc.exec", "params": map[string]any{"cmd": "sleep 1"}},
+		{"jsonrpc": "2.0", "id": 2, "method": "sys.probe", "params": map[string]any{}},
+	}
+	for _, request := range requests {
+		data, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Write(append(data, '\n')); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scanner := bufio.NewScanner(client)
+	for _, expectedID := range []uint64{2, 1} {
+		if !scanner.Scan() {
+			t.Fatalf("missing response: %v", scanner.Err())
+		}
+		var response RpcFrame
+		if err := json.Unmarshal(scanner.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.ID != expectedID || response.Error != nil {
+			t.Fatalf("unexpected response: %+v, want id %d", response, expectedID)
+		}
+	}
+}
+
 func TestEdgeAsyncDispatchDoesNotBlockPong(t *testing.T) {
 	jobsDir = t.TempDir()
 	responses := make(chan RpcFrame, 2)
