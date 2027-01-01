@@ -1,0 +1,88 @@
+name: Fleet binaries
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+      - name: Install locked dependencies and test tools
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y ripgrep shellcheck jq
+          bun install --frozen-lockfile
+      - name: Check source and run self-contained tests
+        run: |
+          bun run typecheck
+          bun run budget
+          shellcheck scripts/*.sh
+          # pi-live requires a signed-in Paseo with a specific model on the workstation.
+          mapfile -t suites < <(find tests -name '*.test.ts' ! -name pi-live.test.ts | sort)
+          bun test --timeout 30000 "${suites[@]}"
+      - name: Compile, smoke-test, and package
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            test "v$(jq -r .version package.json)" = "$GITHUB_REF_NAME"
+          fi
+          bun run build
+          bun run build:bin
+          bash scripts/verify-release.sh
+          mkdir artifacts
+          cp scripts/enroll.sh dist/
+          cd dist
+          for name in fleet-agent vps-mcp-bin fleet-hub-bin; do
+            tar -czf "../artifacts/$name-linux-x64.tar.gz" "$name"
+          done
+          tar -czf ../artifacts/fleet-control-bun.tar.gz vps-mcp.js fleet-hub.js enroll.sh
+          sha256sum fleet-agent vps-mcp-bin fleet-hub-bin vps-mcp.js fleet-hub.js enroll.sh > ../artifacts/BINARIES.sha256
+          cd ../artifacts
+          printf '%s\n' "$GITHUB_SHA" > COMMIT
+          sha256sum *.tar.gz BINARIES.sha256 COMMIT > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-linux-x64
+          path: artifacts/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleet-linux-x64
+          path: artifacts
+      - name: Verify and release the tested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export TMPDIR="$RUNNER_TEMP"
+          cd artifacts
+          sha256sum -c SHA256SUMS
+          test "$(<COMMIT)" = "$GITHUB_SHA"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Fleet $GITHUB_REF_NAME · Linux x64" \
+            --notes "Built and tested by Actions from $GITHUB_SHA. Includes the Fleet dashboard, Bun agents, legacy SSH and Pi wait support. Verify SHA256SUMS before unpacking and BINARIES.sha256 before switching. Existing nodes need no re-enrollment." \
+            *.tar.gz BINARIES.sha256 COMMIT SHA256SUMS

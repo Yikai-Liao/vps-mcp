@@ -75,6 +75,15 @@ conversation text. Stopping the observer does not stop the job. This does not re
 - `VPS_MCP_ADMIN_SECRET`, `PASEO_ENDPOINT`
 - `FLEET_HUB_HOST`, `FLEET_HUB_PORT`, `FLEET_LLM_GUARD_PORT`, `VPS_MCP_CLIPROXY_ENDPOINT`, `CLIPROXY_MGMT_SECRET`
 
+## Release process
+
+Push a matching `v<package.json version>` tag only after the main workflow passes. The
+Fleet binaries workflow builds with Bun 1.5.0, exercises both packaged variants, and
+passes the exact files to a separate tag-only release job. Local builds are for debugging,
+not release uploads. Validate the downloaded `SHA256SUMS`, compare `COMMIT` with the tag,
+and verify the extracted files with `BINARIES.sha256` before deploying. The signed-in
+Paseo integration test remains a workstation check, not a hosted-runner dependency.
+
 ## Verification & Local Build
 
 ```sh
