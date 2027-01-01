@@ -1,6 +1,10 @@
-# vps-mcp
+# [agent-fleet](https://github.com/Yikai-Liao/agent-fleet)
 
 Unified pure-Bun JSON-RPC 2.0 execution and Fleet control plane for local and edge nodes.
+
+Formerly `vps-mcp`. The rename affects the repository and package only. Keep the existing
+`vps-mcp` MCP server name, `vps-mcp.service`, `/opt/vps-mcp`, `/etc/vps-mcp.env`,
+configuration keys, environment variables, tool names and release filenames.
 
 ## Architecture
 
@@ -15,7 +19,7 @@ Unified pure-Bun JSON-RPC 2.0 execution and Fleet control plane for local and ed
 
 - **Antigravity CLI**: `agy mcp add --type http fleet https://hub.example/mcp` and authenticate with the Hub. Only one MCP tool, `codemode`, is advertised.
 - **Gemini app**: where custom MCP apps are [available for the account](https://support.google.com/gemini/answer/17209137), configure the public HTTPS `/mcp` URL and [OAuth](https://developers.google.com/connected-apps/mcp/oauth). Check the exact client redirect, issuer, consent, tool listing and a read-only call before enabling writes. A private hostname or a local Pi token is not an OAuth setup. This route has not been verified with a live Gemini account.
-- **Pi**: use the companion `pi-agent-config` extension with `PI_VPS_URL=https://hub.example` and `PI_VPS_TOKEN` set to a bearer access token. A native client posts JSON `{ "name": "catalog" }` to `/v1/operations` for schema version 1, then `{ "name": "hosts", "input": {} }` etc. No second evaluator or second MCP Code Mode tool in Pi.
+- **Pi**: use the companion extension from `pi-kit` with `PI_VPS_URL=https://hub.example` and `PI_VPS_TOKEN` set to a bearer access token. A native client posts JSON `{ "name": "catalog" }` to `/v1/operations` for schema version 1, then `{ "name": "hosts", "input": {} }` etc. No second evaluator or second MCP Code Mode tool in Pi.
 
 This replaces `vps.target(...)`, `vps.help(...)` and the positional SDK. Upgrade the Hub and agents before relying on workspace, job receipts or summaries. An old agent can still answer `hostname` but reject `job.submit`. Never retry via an unkeyed fallback.
 
@@ -144,7 +148,8 @@ conversation text. Stopping the observer does not stop the job. This does not re
 Push a matching `v<package.json version>` tag only after the main workflow passes. The
 Fleet binaries workflow builds with Bun 1.5.0, exercises both packaged variants, and
 passes the exact files to a separate tag-only release job. Local builds are for debugging,
-not release uploads. Validate the downloaded `SHA256SUMS`, compare `COMMIT` with the tag,
+not release uploads. From [GitHub Releases](https://github.com/Yikai-Liao/agent-fleet/releases),
+validate the downloaded `SHA256SUMS`, compare `COMMIT` with the tag,
 and verify the extracted files with `BINARIES.sha256` before deploying. The signed-in
 Paseo integration test remains a workstation check, not a hosted-runner dependency.
 

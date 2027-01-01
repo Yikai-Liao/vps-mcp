@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "vps-mcp",
+      "name": "agent-fleet",
       "dependencies": {
         "@getpaseo/client": "0.21.2",
         "@modelcontextprotocol/sdk": "^1.32.2",
