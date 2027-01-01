@@ -1,11 +1,7 @@
 import { Worker } from "node:worker_threads";
-import piHelp from "../help/pi.txt" with { type: "text" };
-import netHelp from "../help/net.txt" with { type: "text" };
-import targetHelp from "../help/target.txt" with { type: "text" };
-export { piHelp as PI_HELP, netHelp as NET_HELP };
 import type { AppConfig } from "./config.ts";
-import type { PiSupervisor } from "./pi.ts";
-import type { TargetFacade } from "./target.ts";
+import type { Entry, Operations } from "./operations.ts";
+import type { ImageResult } from "./types.ts";
 function sourceError(error: unknown, code: string): string {
   const e = error instanceof Error ? error : new Error(String(error)), name = e.name || "Error";
   const match = e.name === "SyntaxError"
@@ -38,139 +34,93 @@ const fmt = (v) => typeof v === "string" ? v : (() => {
 })();
 const log = (...v) => parentPort.postMessage({ log: v.map(fmt).join(" ") });
 globalThis.console = { log, info: log, warn: log, error: log, debug: log };
-const tMethods = ["read","image","write","edit","grep","find","exec","run","spawn",
-  "worktree","pi","net","agents","skills","skill"];
-const piMethods = ["models","list","status","subagent","wait","spawn","send","steer",
-  "followUp","configure","permit","stop"];
-const netMethods = ["status","proxies","switch","probe","mode","policy","setPolicy",
-  "upsertLane","removeLane","upsertRule","removeRule","applyPolicy","audit"];
-const proxy = (names, get) => new Proxy({}, { get, ownKeys: () => names,
-  getOwnPropertyDescriptor: (_, k) => names.includes(k)
-    ? { enumerable: true, configurable: true } : undefined });
-const isOpts = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const target = (name, defaults = {}) => {
-  const tName = name ?? "local";
-  const addCwd = (args, i) => {
-    const n = [...args];
-    if (defaults.cwd !== undefined && (n[i] === undefined || isOpts(n[i]))) {
-      n[i] = { cwd: defaults.cwd, ...n[i] };
-    }
-    return n;
-  };
-  return proxy(tMethods, (_, key) => {
-    if (key === "worktree") return {
-      ensure: (...a) => call("target", ["ensureWorktree", tName, ...a]),
-      remove: (...a) => call("target", ["removeWorktree", tName, ...a]),
-    };
-    if (key === "pi") return proxy(piMethods, (_, m) => (...a) => {
-      if (m === "models" || m === "list" || m === "spawn") {
-        return call("pi." + m, [{ target: tName, ...(a[0] || {}) }]);
-      }
-      const i = ["subagent","send","steer","followUp"].includes(String(m)) ? 2 : 1;
-      const n = [...a]; n[i] = { target: tName, ...(n[i] || {}) }; return call("pi." + m, n);
-    });
-    if (key === "net") return proxy(netMethods, (_, m) => (...a) => {
-      if (m === "status") return call("net.status", [tName]);
-      if (m === "proxies") return call("net.proxies", [a[0], tName]);
-      if (m === "switch") return call("net.switch", [a[0], a[1], tName]);
-      if (m === "probe" || m === "mode" || m === "applyPolicy") {
-        return call("net." + m, [{ target: tName, ...(a[0] || {}) }]);
-      }
-      if (m === "audit") return call("net.audit", [{ targets: [tName], ...(a[0] || {}) }]);
-      return call("net." + m, a);
-    });
-    if (key === "run") return async (cmd, opts = {}) => {
-      if (!isOpts(opts)) throw new TypeError("target.run: options must be an object");
-      const allowed = ["cwd","env","stdin","timeoutSec","tailLines"];
-      for (const k of Object.keys(opts)) if (!allowed.includes(k)) {
-        throw new TypeError("target.run: unknown option " + k +
-          " (allowed: " + allowed.join(", ") + ")");
-      }
-      const tailLines = opts.tailLines ?? 80;
-      const maxSec = Math.max(1, Math.floor((workerData.timeoutMs - 1500) / 1000));
-      const timeout = opts.timeoutSec ?? Math.min(25, maxSec);
-      if (!Number.isFinite(timeout) || timeout < 0 ||
-        !Number.isInteger(tailLines) || tailLines < 0) {
-        throw new TypeError("target.run: invalid timeoutSec or tailLines");
-      }
-      if (opts.timeoutSec !== undefined && timeout * 1000 >= workerData.timeoutMs) {
-        throw new RangeError("target.run: timeoutSec (" + timeout +
-          "s) must be below codemode timeout_ms (" + workerData.timeoutMs + "ms)");
-      }
-      const { timeoutSec: _t, tailLines: _l, ...spawnOpts } = opts;
-      const job = await call("jobs.spawn", [tName, cmd, { cwd: defaults.cwd, ...spawnOpts }]);
-      const end = Date.now() + timeout * 1000; let waited;
-      do {
-        const sec = Math.max(0, Math.min(20, Math.ceil((end - Date.now()) / 1000)));
-        waited = await call("jobs.wait", [job.id, { target: tName, timeoutSec: sec, tailLines }]);
-      } while (!waited.done && Date.now() < end);
-      return { jobId: job.id, ...waited };
-    };
-    if (key === "spawn") return (...a) => call("jobs.spawn", [tName, ...addCwd(a, 1)]);
-    return (...a) => {
-      if ((key === "find" || key === "grep") && isOpts(a[1])) {
-        if (a[2] !== undefined) throw new TypeError("path supplied as options with extra argument");
-        a = [a[0], undefined, a[1]];
-      }
-      if (["agents","skills","skill"].includes(key)) {
-        const n = [...a], i = key === "skill" ? 2 : 0;
-        n[i] ??= defaults.cwd; return call("target", [key, tName, ...n]);
-      }
-      const i = key === "write" || key === "grep" || key === "find" ? 2 :
-        key === "edit" ? (typeof a[1] === "string" ? 3 : 2) : 1;
-      const op = { read: "readFile", write: "writeFile", edit: "editFile" }[key] || key;
-      return call("target", [op, tName, ...addCwd(a, i)]);
-    };
-  });
-};
 globalThis.inputs = freeze(workerData.inputs || {});
-globalThis.vps = {
-  help: (topic) => {
-    if (Object.hasOwn(workerData.help, topic)) return workerData.help[topic];
-    throw new Error("Unknown help topic: " + topic + " (expected target, pi or net)");
-  },
-  targets: (...a) => call("targets", a), target,
-  jobs: proxy(["list","get","wait","logs","cancel","spawn"],
-    (_, k) => (...a) => call("jobs." + k, a)),
-  pi: proxy(piMethods, (_, k) => (...a) => call("pi." + k, a)),
-  net: proxy(netMethods, (_, k) => (...a) => call("net." + k, a)),
+globalThis.tools = Object.create(null);
+for (const { name, namespace } of workerData.catalog) {
+  const group = tools[namespace] ??= Object.create(null);
+  group[name] = input => call(name, input ?? {});
+}
+freeze(tools);
+globalThis.text = log;
+globalThis.api = (...names) => {
+  const rows = workerData.catalog;
+  if (!names.length) {
+    return Object.fromEntries(Object.keys(tools).map(ns => [ns, Object.keys(tools[ns])]));
+  }
+  return names.map(query => {
+    const q = String(query).replace(/^tools\\./, "");
+    const group = rows.filter(r => r.namespace === q);
+    if (group.length) return group.map(r => r.signature).join("\\n");
+    const hit = rows.find(r => r.name === q || r.namespace + "." + r.name === q);
+    if (!hit) throw new Error("Unknown tool " + q + "; call api() for names");
+    return [hit.signature, hit.description, hit.detail].join("\\n");
+  }).join("\\n");
 };
-globalThis.t = target(workerData.target || "local", { cwd: workerData.cwd });
 const AsyncFn = Object.getPrototypeOf(async function () {}).constructor;
 Promise.resolve().then(() => (new AsyncFn('"use strict";\\n' + workerData.code))())
-  .then((value) => parentPort.postMessage({ result: value }))
+  .then((value) => {
+    if (pending.size) throw new Error("Unawaited tools; check remote work before retrying");
+    parentPort.postMessage({ result: value });
+  })
   .catch((e) => parentPort.postMessage({
     failure: { name: e.name, message: e.message, stack: e.stack },
   }));
 `;
+function shape(s: any): string {
+  if (s.anyOf) return s.anyOf.map(shape).join("|");
+  if (s.enum) return s.enum.map((v: unknown) => JSON.stringify(v)).join("|");
+  if (s.type === "array") return shape(s.items ?? {}) + "[]";
+  if (s.properties) {
+    const args = Object.entries(s.properties).map(([k, v]) =>
+      k + (s.required?.includes(k) ? "" : "?") + ":" + shape(v));
+    return "{" + args.join(", ") + "}";
+  }
+  return s.type?.toString().replaceAll(",", "|") ?? "unknown";
+}
+
+function signature({ namespace, name, description, parameters, outputSchema }: Entry) {
+  return {
+    namespace, name, description,
+    signature: "tools." + namespace + "." + name + "(" + shape(parameters) + ")",
+    detail: "=> " + shape(outputSchema),
+  };
+}
+
+/** Bun executes with service privileges. Each operation uses the same contract as Pi. */
 export class CodeModeRunner {
-  constructor(
-    private readonly deps: { config: AppConfig; targets: TargetFacade; pi: PiSupervisor },
-  ) {}
+  private readonly catalog;
+  constructor(private readonly deps: {
+    config: AppConfig;
+    operations: Pick<Operations, "catalog" | "call">;
+  }) {
+    this.catalog = deps.operations.catalog.map(signature);
+  }
   async run(
     code: string,
     opts: {
       timeoutMs?: number; inputs?: Record<string, unknown>;
-      target?: string; cwd?: string; maxOutputBytes?: number;
+      maxOutputBytes?: number; recipe?: boolean;
     } = {},
   ) {
-    const started = Date.now(), logs: string[] = [], images: unknown[] = [];
+    const started = Date.now(), logs: string[] = [], images: ImageResult[] = [];
     const timeout = Math.min(
       Math.max(1, opts.timeoutMs ?? this.deps.config.defaultTimeoutMs ?? 30000),
       this.deps.config.maxTimeoutMs ?? 120000,
     );
     return new Promise((resolve) => {
-      let calls = 0, settled = false;
+      let calls = 0, logged = 0, settled = false;
       const worker = new Worker(WORKER_SCRIPT, {
         eval: true,
         workerData: {
-          code, inputs: opts.inputs || {}, target: opts.target || "local",
-          cwd: opts.cwd, timeoutMs: timeout, help: { pi: piHelp, net: netHelp, target: targetHelp },
+          code, inputs: opts.inputs,
+          catalog: opts.recipe ? this.catalog.filter(t => t.name !== "script") : this.catalog,
         },
       });
       const finish = (res: unknown): void => {
         if (settled) return;
-        settled = true; clearTimeout(timer); resolve(res);
+        settled = true;
+        clearTimeout(timer);
+        resolve({ durationMs: Date.now() - started, logs, images, ...(res as object) });
       };
       const timer = setTimeout(() => {
         const note = calls
@@ -188,21 +138,33 @@ export class CodeModeRunner {
       });
       worker.on("message", async (m) => {
         if (settled) return;
-        if (m.log) logs.push(m.log);
+        if ("log" in m) {
+          logged += Buffer.byteLength(m.log);
+          if (logged > 2 ** 20 || logs.length >= 10000) {
+            finish({ ok: false, error: "Console limit exceeded; filter before logging" });
+            void worker.terminate();
+          } else logs.push(m.log);
+          return;
+        }
         if ("result" in m || m.failure) {
-          const errObj = m.failure ? Object.assign(new Error(m.failure.message), {
-            name: m.failure.name, stack: m.failure.stack,
-          }) : null;
-          const failure = errObj ? sourceError(errObj, code) : undefined;
-          const fmt = m.result === undefined ? ""
-            : typeof m.result === "string" ? m.result : JSON.stringify(m.result);
-          const output = logs.length ? JSON.stringify({ result: m.result ?? null, logs }) : fmt;
-          const max = Math.min(this.deps.config.maxOutputChars, opts.maxOutputBytes ?? 24576);
-          const bytes = Buffer.byteLength(output);
-          const finalOutput = bytes > max
-            ? this.formatTruncated(m.result, logs, output, bytes, max) : output;
-          finish({ ok: !failure, value: m.result, output: finalOutput, logs, images,
-            ...(failure ? { error: failure } : {}), durationMs: Date.now() - started });
+          try {
+            const errObj = m.failure ? Object.assign(new Error(m.failure.message), {
+              name: m.failure.name, stack: m.failure.stack,
+            }) : null;
+            const failure = errObj ? sourceError(errObj, code) : undefined;
+            const fmt = m.result === undefined ? ""
+              : typeof m.result === "string" ? m.result : JSON.stringify(m.result);
+            const output = logs.length ? JSON.stringify({ result: m.result ?? null, logs }) : fmt;
+            const max = Math.min(this.deps.config.maxOutputChars, opts.maxOutputBytes ?? 24576);
+            const bytes = Buffer.byteLength(output);
+            const finalOutput = bytes > max
+              ? this.formatTruncated(m.result, logs, output, bytes, max) : output;
+            finish({ ok: !failure, value: m.result, output: finalOutput, logs, images,
+              truncated: bytes > max,
+              ...(failure ? { error: failure } : {}), durationMs: Date.now() - started });
+          } catch {
+            finish({ ok: false, error: "Return JSON-serializable data" });
+          }
           void worker.terminate(); return;
         }
         if (!m.path) return;
@@ -210,29 +172,26 @@ export class CodeModeRunner {
           worker.postMessage({ reply: true, id: m.id, error: "RPC limit exceeded" }); return;
         }
         try {
-          const [name, method] = String(m.path).split(".");
-          let value: unknown;
-          if (name === "target") {
-            const [op, tName, ...args] = m.args;
-            value = await this.deps.targets.dispatch(
-              "target." + op, [tName, ...args], images as never,
-            );
-          } else if (name === "targets") {
-            value = await this.deps.targets.dispatch("targets.list", m.args, images as never);
-          } else if (name === "jobs" || name === "net") {
-            value = await this.deps.targets.dispatch(m.path, m.args, images as never);
-          } else if (name === "pi") {
-            // Reserve time for status retrieval, serialization and the worker round trip.
-            const deadline = started + timeout - Math.min(2000, Math.ceil(timeout / 3));
-            value = await this.deps.pi.dispatch(method!, m.args, deadline);
-          }
-          worker.postMessage({ reply: true, id: m.id, value });
+          const deadline = started + timeout - Math.min(2000, Math.ceil(timeout / 3));
+          if (opts.recipe && m.path === "script") throw new Error("Nested recipe");
+          const value = await this.deps.operations.call(m.path, m.args, { deadline, images });
+          if (!settled) worker.postMessage({ reply: true, id: m.id, value });
         } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          worker.postMessage({ reply: true, id: m.id, error: msg });
+          const error = e instanceof Error ? e.message : String(e);
+          if (!settled) worker.postMessage({ reply: true, id: m.id, error });
         }
       });
     });
+  }
+  async recipe(code: string, inputs: Record<string, unknown>, deadline: number) {
+    const result = await this.run(code, {
+      inputs, recipe: true, timeoutMs: deadline - Date.now(),
+    }) as { ok: boolean; error?: string; truncated?: boolean; output: string;
+      value: unknown; images: ImageResult[]; logs: string[] };
+    if (!result.ok) throw new Error(result.error ?? "Recipe failed");
+    if (result.images.length) throw new Error("Return image paths, not attachments, in recipes");
+    if (result.truncated) return JSON.parse(result.output);
+    return { value: result.value ?? null, ...(result.logs.length ? { logs: result.logs } : {}) };
   }
   private formatTruncated(
     res: unknown, logs: string[], out: string, bytes: number, max: number,

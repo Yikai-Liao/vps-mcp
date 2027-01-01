@@ -1,6 +1,8 @@
 import { mkdir, open, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { gitWorktree } from "./workspace.ts";
+export { gitWorktree };
 export type Params = Record<string, unknown>;
 export const asRecord = (v: unknown): Params =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Params) : {};
@@ -78,29 +80,6 @@ async function runRg(args: string[], cwd: string): Promise<string> {
   if (code === 1) return "";
   if (code !== 0) throw new Error(stderr.trim() ? `rg: ${stderr.trim()}` : `rg exited ${code}`);
   return stdout;
-}
-export async function gitWorktree(rawRepo: string, lane: string, baseRef: string, action: string) {
-  const repo = resolve(rawRepo);
-  if (!lane) throw new Error("lane required");
-  const wtPath = join(dirname(repo), `${basename(repo)}-wt`, lane);
-  if (action === "remove") {
-    const r = await execOut(["git", "-C", repo, "worktree", "remove", "--force", wtPath]);
-    if (r.code !== 0) {
-      if (!(await stat(wtPath).then(() => true).catch(() => false))) return { removed: false };
-      throw new Error(`git worktree remove: ${(r.stderr || r.stdout).trim()}`);
-    }
-    return { removed: true };
-  }
-  const branch = `lane/${lane}`;
-  if (await stat(wtPath).then(() => true).catch(() => false)) {
-    return { path: wtPath, branch, created: false };
-  }
-  await mkdir(dirname(wtPath), { recursive: true });
-  const r = await execOut(
-    ["git", "-C", repo, "worktree", "add", "-b", branch, wtPath, baseRef || "HEAD"],
-  );
-  if (r.code !== 0) throw new Error(`git worktree add: ${(r.stderr || r.stdout).trim()}`);
-  return { path: wtPath, branch, created: true };
 }
 const skillRoots = (cwd: string): string[] => [
   join(cwd, ".agents", "skills"), join(homedir(), ".agents", "skills"),

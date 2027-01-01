@@ -43,7 +43,7 @@ for format in bin js; do
   curl --max-time 15 -fsS -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' "$api/mcp" --data-binary @- <<'JSON' |
 {"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"codemode","arguments":{
-  "code":"return (await t.exec(['printf','smoke-ok'])).stdout"
+  "code":"return tools.vps.exec({targets:['local'],argv:['printf','smoke-ok']})"
 }}}
 JSON
     jq -e '.result | (.isError != true and (.content[0].text | contains("smoke-ok")))'

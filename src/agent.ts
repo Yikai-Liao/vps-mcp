@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { asRecord, contentHash, handleFilesystem } from "./agent-fs.ts";
 import { handleJobs, setJobsDir } from "./agent-jobs.ts";
+import { handleWorkspace } from "./workspace.ts";
 import { handleNetRpc } from "./agent-net.ts";
 export interface RpcEnvelope {
   jsonrpc: "2.0"; id?: number; method?: string; params?: unknown;
@@ -15,6 +16,7 @@ const FS_METHODS = new Set([
   "fs.find", "fs.agents", "fs.skills", "fs.skill", "git.worktree",
 ]);
 const JOB_METHODS = new Set([
+  "job.submit", "job.lookup", "job.summary",
   "proc.exec", "job.spawn", "job.list", "job.status", "job.logs", "job.wait", "job.cancel",
 ]);
 const NET_METHODS = new Set([
@@ -23,6 +25,7 @@ const NET_METHODS = new Set([
 export async function dispatchAgentRpc(method: string, rawParams: unknown): Promise<unknown> {
   if (method === "sys.probe") return { ok: true };
   const params = asRecord(rawParams);
+  if (method.startsWith("workspace.")) return handleWorkspace(method, params);
   if (FS_METHODS.has(method)) return handleFilesystem(method, params);
   if (JOB_METHODS.has(method)) return handleJobs(method, params);
   if (NET_METHODS.has(method)) return handleNetRpc(method, params);
@@ -53,12 +56,12 @@ export async function serveUnixSocket(
     }
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     await mkdir(stageDir, { mode: 0o700 });
-    const listener = Bun.listen<{ buffer: string }>({
+    const listener = Bun.listen<{ buffer: string; decoder: TextDecoder }>({
       unix: tmpSock,
       socket: {
-        open(sock) { sock.data = { buffer: "" }; },
+        open(sock) { sock.data = { buffer: "", decoder: new TextDecoder() }; },
         data(sock, chunk) {
-          sock.data.buffer += Buffer.from(chunk).toString("utf8");
+          sock.data.buffer += sock.data.decoder.decode(chunk, { stream: true });
           const lines = sock.data.buffer.split("\n");
           sock.data.buffer = lines.pop() ?? "";
           for (const line of lines) if (line.trim()) {

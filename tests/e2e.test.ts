@@ -22,8 +22,7 @@ describe("behavioral integration", () => {
   test("worker timeout preempts an infinite loop", async () => {
     const runner = new CodeModeRunner({
       config,
-      targets: {} as never,
-      pi: {} as never,
+      operations: { catalog: [], call: async () => { throw new Error("unexpected RPC"); } },
     });
     const started = Date.now();
     const result = await runner.run("while (true) {}", { timeoutMs: 300 }) as {

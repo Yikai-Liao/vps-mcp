@@ -4,23 +4,11 @@ import type { AppConfig } from "./config.ts";
 import { compileMihomoYaml, loadEgressPolicy, saveEgressPolicy } from "./net-policy.ts";
 import { RpcHub } from "./rpc-hub.ts";
 import type { EgressLane, EgressRule, ImageResult, NodeManifest, TargetProbe } from "./types.ts";
-const targetMethods: Record<string, string> = {
-  "target.readFile": "fs.read", "target.image": "fs.image", "target.writeFile": "fs.write",
-  "target.editFile": "fs.edit", "target.grep": "fs.grep", "target.find": "fs.find",
-  "target.exec": "proc.exec", "target.agents": "fs.agents", "target.skills": "fs.skills",
-  "target.skill": "fs.skill", "target.ensureWorktree": "git.worktree",
-  "target.removeWorktree": "git.worktree",
-};
 const jobMethods: Record<string, string> = {
   "jobs.spawn": "job.spawn", "jobs.list": "job.list", "jobs.wait": "job.wait",
   "jobs.logs": "job.logs", "jobs.cancel": "job.cancel", "jobs.get": "job.status",
 };
 const allowedOptions: Record<string, string[]> = {
-  "target.readFile": ["cwd", "offset", "limit"], "target.image": ["cwd"],
-  "target.writeFile": ["cwd", "expectedSha256"], "target.editFile": ["cwd", "expectedSha256"],
-  "target.grep": ["cwd", "glob", "limit"],
-  "target.find": ["cwd", "includeHidden", "respectGitignore", "limit"],
-  "target.exec": ["cwd", "env", "stdin", "timeoutSec", "heavy"],
   "jobs.spawn": ["cwd", "env", "stdin", "key", "worktree", "heavy"],
   "jobs.list": ["target", "status", "limit", "tailLines"],
   "jobs.wait": ["target", "untilPattern", "timeoutSec", "mode", "tailLines"],
@@ -37,16 +25,14 @@ function validateOptions(op: string, value: unknown): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError(`${op}: options must be an object`);
   }
-  const shown = op.replace("target.readFile", "target.read")
-    .replace("target.writeFile", "target.write").replace("target.editFile", "target.edit");
   for (const key of Object.keys(value)) if (!allowed.includes(key)) {
-    throw new TypeError(`${shown}: unknown option "${key}" (allowed: ${allowed.join(", ")})`);
+    throw new TypeError(`${op}: unknown option "${key}" (allowed: ${allowed.join(", ")})`);
   }
 }
 export class TargetFacade {
   private readonly jobTargets = new Map<string, string>();
   constructor(private readonly config: AppConfig, private readonly hub: RpcHub) {}
-  async targets(): Promise<TargetProbe[]> {
+  inventory() {
     const manifests = this.hub.listManifests();
     const peers = (this.config.peers ?? []).filter(
       (p) => !manifests.some((n) => n.nodeId === p.id),
@@ -63,7 +49,10 @@ export class TargetFacade {
         defaultCwd: p.defaultCwd ?? "", hostname: p.hostname,
       })),
     ];
-    return Promise.all(all.map(async (target) => {
+    return all;
+  }
+  async targets(): Promise<TargetProbe[]> {
+    return Promise.all(this.inventory().map(async (target) => {
       if (!this.hub.isOnline(target.name) && !this.hub.hasPeerConfig(target.name)) {
         return { ...target, online: false, maxJobs: this.config.maxJobs };
       }
@@ -77,12 +66,12 @@ export class TargetFacade {
       }
     }));
   }
-  private defaultCwdFor(target: string): string {
+  defaultCwdFor(target: string): string {
     if (target === "local") return this.config.defaultCwd;
     return this.hub.listManifests().find((n) => n.nodeId === target)?.defaultCwd ??
       this.config.peers?.find((p) => p.id === target)?.defaultCwd ?? "";
   }
-  private normTarget(name?: string): string {
+  normTarget(name?: string): string {
     const aliases = this.config.localAliases ?? [], localId = this.config.localNodeId || "local";
     return !name || name === "local" || name === localId || aliases.includes(name) ? "local" : name;
   }
@@ -204,35 +193,23 @@ export class TargetFacade {
     }
     throw new Error(`Unknown net operation: ${op}`);
   }
-  async dispatch(op: string, args: unknown[], images: ImageResult[]): Promise<unknown> {
-    if (op === "targets.list") return this.targets();
-    if (op.startsWith("net.")) return this.dispatchNet(op, args);
-    const method = targetMethods[op] ?? jobMethods[op];
-    if (!method) throw new Error(`Unknown operation: ${op}`);
-    if (targetMethods[op]) {
-      const optIdx = op === "target.writeFile" || op === "target.grep" || op === "target.find" ? 3
-        : op === "target.editFile" ? (typeof args[2] === "string" ? 4 : 3) : 2;
-      validateOptions(op, args[optIdx]);
-      const [rawTarget, ...params] = args as [string, ...unknown[]];
-      const target = this.normTarget(rawTarget);
-      const payload = this.targetParams(target, op, params);
-      const limit = op === "target.find" ? payload.limit : undefined;
-      if (limit !== undefined && (!Number.isInteger(limit) || Number(limit) < 0)) {
-        throw new TypeError("target.find: limit must be a non-negative integer");
+  /** Already validated named arguments, never positional SDK calls. */
+  async on<T = unknown>(method: string, params: {
+    target: string; cwd?: string; [field: string]: unknown;
+  }, images: ImageResult[] = []): Promise<T> {
+    const { target: name, ...payload } = params;
+    const target = this.normTarget(name);
+    payload.cwd ??= this.defaultCwdFor(target);
+    const value = await this.hub.call<T>(target, method, payload);
+    if (method === "fs.find") {
+      const paths = typeof value === "string" ? value.split("\n").filter(Boolean) : value;
+      if (!Array.isArray(paths)) throw new Error("Invalid find response");
+      if (payload.limit === undefined && paths.length > 200) {
+        throw new Error("More than 200 matches; specify limit or narrow glob");
       }
-      const value = await this.hub.call(target, method, payload);
-      if (op === "target.find") {
-        const found = Array.isArray(value) ? (value as string[])
-          : typeof value === "string" ? (value ? value.split("\n") : []) : [];
-        if (limit === undefined && found.length > 200) {
-          throw new Error(
-            `target.find: ${found.length} matches exceed default limit 200; ` +
-              "specify limit or narrow glob",
-          );
-        }
-        return limit === undefined ? found : found.slice(0, Number(limit));
-      }
-      if (op !== "target.image") return value;
+      return paths.slice(0, payload.limit as number | undefined) as T;
+    }
+    if (method === "fs.image") {
       const image = value as ImageResult;
       const totalBytes = images.reduce((sum, item) => sum + item.bytes, 0), cap = 12 * 1024 * 1024;
       if (images.length >= 4 || image.bytes > cap || totalBytes + image.bytes > cap) {
@@ -241,8 +218,15 @@ export class TargetFacade {
       const index = images.push(image) - 1;
       return {
         attached: true, index, path: image.path, mimeType: image.mimeType, bytes: image.bytes,
-      };
+      } as T;
     }
+
+    return value;
+  }
+  async dispatch(op: string, args: unknown[], _images: ImageResult[]): Promise<unknown> {
+    if (op.startsWith("net.")) return this.dispatchNet(op, args);
+    const method = jobMethods[op];
+    if (!method) throw new Error(`Unknown operation: ${op}`);
     const options = (op === "jobs.spawn" ? args[2] : op === "jobs.list" ? args[0] : args[1]) as
       Record<string, unknown> | undefined;
     validateOptions(op, options);
@@ -297,43 +281,5 @@ export class TargetFacade {
         ...row, cmd: typeof row.cmd === "string" && row.cmd.length > 160
           ? row.cmd.slice(0, 160) + "…" : row.cmd,
       }));
-  }
-  private targetParams(target: string, op: string, params: unknown[]): Record<string, unknown> {
-    const cwd = this.defaultCwdFor(target);
-    switch (op) {
-      case "target.readFile":
-      case "target.image": return { path: params[0], cwd, ...((params[1] as object) ?? {}) };
-      case "target.writeFile":
-        return { path: params[0], content: params[1], cwd, ...((params[2] as object) ?? {}) };
-      case "target.editFile": {
-        const isPair = typeof params[1] === "string";
-        const edits = isPair ? [{ oldText: params[1], newText: params[2] }] : params[1];
-        const opts = ((isPair ? params[3] : params[2]) as object) ?? {};
-        return { path: params[0], edits, cwd, ...opts };
-      }
-      case "target.grep":
-      case "target.find":
-        return { [op === "target.grep" ? "pattern" : "glob"]: params[0],
-          path: params[1], cwd, ...((params[2] as object) ?? {}) };
-      case "target.exec": {
-        const opts = (params[1] as Record<string, unknown>) ?? {}, tSec = opts.timeoutSec;
-        const bad = tSec !== undefined &&
-          (!Number.isInteger(tSec) || Number(tSec) < 1 || Number(tSec) > 18);
-        if (bad) {
-          throw new RangeError(
-            "target.exec: timeoutSec must be an integer from 1 to 18; use spawn for longer tasks",
-          );
-        }
-        return Array.isArray(params[0])
-          ? { argv: params[0], cwd, ...opts } : { cmd: params[0], cwd, ...opts };
-      }
-      case "target.agents":
-      case "target.skills": return { cwd: params[0] ?? cwd };
-      case "target.skill": return { name: params[0], relPath: params[1], cwd: params[2] ?? cwd };
-      case "target.ensureWorktree":
-        return { action: "ensure", repo: params[0], lane: params[1], baseRef: params[2] };
-      case "target.removeWorktree": return { action: "remove", repo: params[0], lane: params[1] };
-      default: throw new Error(`Unknown target operation: ${op}`);
-    }
   }
 }

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { loadConfig } from "../src/config.ts";
 import { PiSupervisor } from "../src/pi.ts";
+import { Operations } from "../src/operations.ts";
 import { CodeModeRunner } from "../src/runner.ts";
 import { compileMihomoYaml, defaultEgressPolicy } from "../src/net-policy.ts";
 import { waitLoop } from "../bin/vps-pi-wait.ts";
@@ -40,7 +41,8 @@ function fixture() {
     },
   };
   const pi = new PiSupervisor(config, { driverFactory: () => client });
-  const runner = new CodeModeRunner({ config, pi, targets: {} as any });
+  const operations = new Operations(config, {} as never, {} as never, pi);
+  const runner = new CodeModeRunner({ config, operations });
   return { pi, runner, events, client, reads: () => reads, approvals: () => approvals };
 }
 
@@ -72,7 +74,7 @@ test("Paseo notification wakes matching wait and is rechecked against current st
   const original = client.fetchAgent;
   const promise = pi.dispatch("wait", ["working", { timeoutSec: 2 }]);
   await Bun.sleep(25);
-  expect(events.size).toBe(2);
+  expect(events.size).toBe(1);
   for (const listener of events) listener({ type: "agent_update", agentId: "other" });
   await Bun.sleep(15);
   expect(reads()).toBe(1);
@@ -82,20 +84,27 @@ test("Paseo notification wakes matching wait and is rechecked against current st
   expect(result.done).toBe(true);
   expect(result.elapsedMs).toBeLessThan(1400);
   expect(reads()).toBe(2);
-  expect(events.size).toBe(1);
+  expect(events.size).toBe(0);
   pi.close();
 });
 
 test("bounded waits return before Code Mode's deadline without cancelling remote work", async () => {
   const { runner, pi, events } = fixture();
-  const result: any = await runner.run('return await t.pi.wait("working", {timeoutSec:120})',
-    { timeoutMs: 750 });
+  const result: any = await runner.run(`
+    return await tools.vps.session_wait({ target: "local", ids: ["working"], timeoutSec: 120 });
+  `, { timeoutMs: 750 });
   expect(result.ok).toBe(true);
   expect(result.value.waitExpired).toBe(true);
   expect(result.value.done).toBe(false);
-  expect(events.size).toBe(1);
-  const help: any = await runner.run('return vps.help("target")');
-  expect(help.output).toContain("vps.jobs.wait");
+  expect(events.size).toBe(0);
+  const help: any = await runner.run("return await api('vps.wait')");
+  expect(help.ok).toBe(true);
+  const signature = help.output.split("\n")[0];
+  expect(signature).toMatch(/^tools\.vps\.wait\(\{/);
+  expect(signature).toContain("target:string");
+  expect(signature).toContain("ids:string[]");
+  expect(signature).toContain("untilPattern?:string");
+  expect(signature).toContain("timeoutSec?:integer");
   pi.close();
 });
 
@@ -111,16 +120,11 @@ test("CLI checks once at zero and returns attention without waiting the entire i
   pi.close();
 });
 
-test("managed default auto-approval respects opt-out, questions and client identity", async () => {
+test("waiting never auto-approves tools or questions", async () => {
   const { pi, approvals } = fixture();
-  const tool = { type: "tool", requestId: "one" };
-  await pi.dispatch("spawn", [{ workspaceId: "w", autoApprove: false }]);
-  expect(await pi.handlePermissionRequest("managed", tool)).toBe(false);
-  await pi.dispatch("spawn", [{ workspaceId: "w" }]);
-  expect(await pi.handlePermissionRequest("managed", tool, {} as any)).toBe(false);
-  expect(await pi.handlePermissionRequest("managed", { type: "question" })).toBe(false);
-  expect(await pi.handlePermissionRequest("managed", tool)).toBe(true);
-  expect(approvals()).toBe(1);
+  const result: any = await pi.dispatch("wait", ["ask", { timeoutSec: 0 }]);
+  expect(result.attentionIds).toEqual(["ask"]);
+  expect(approvals()).toBe(0);
   pi.close();
 });
 

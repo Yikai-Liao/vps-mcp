@@ -4,10 +4,77 @@ Unified pure-Bun JSON-RPC 2.0 execution and Fleet control plane for local and ed
 
 ## Architecture
 
-- **Hub data plane (`src/server.ts`)**: Single stateless MCP `codemode` tool over `POST /mcp`, Web-native OAuth 2.1 + PKCE S256 (`src/oauth.ts`), Bun `node:worker_threads` hard-preempted runner (`src/runner.ts`), local Unix socket + edge WebSocket + SSH peer RPC hub (`src/rpc-hub.ts`), and thin Paseo Pi client (`src/pi.ts`).
+- **Hub data plane (`src/server.ts`)**: MCP `codemode` on `POST /mcp` and native operations on `POST /v1/operations` share OAuth bearer verification and the same schema/handlers (`src/operations.ts`). The Hub runs trusted JS in a Bun worker. Native Pi keeps its own Code Mode runtime. The RPC hub routes to Unix sockets, WebSocket edges and SSH peers. Paseo supplies provider discovery, dedicated agent sessions and observation.
 - **Fleet control plane (`src/enroll.ts`, `src/llm-guard.ts`)**: Decoupled enrollment, per-node atomic JSON manifests (`<dataDir>/nodes/<nodeId>.json`), server-rendered `/fleet` admin page, and `:18317` strict allowlist LLM Guard proxy.
 - **Precompiled Bun AOT executor (`src/agent.ts`, `src/agent-fs.ts`, `src/agent-jobs.ts`)**: Single standalone `bun compile --trim` binary serving `--socket` (Hub local Unix socket), `--hub` / `FLEET_UPLINKS` (Edge multi-uplink outbound WebSocket), detached process-group jobs, and `--supervise` fallback.
 - **Edge installer (`scripts/enroll.sh`)**: Zero-sudo POSIX `sh` script configuring `0600` credentials under `$HOME/.config/vps-fleet/`, non-destructive Codex `[model_providers.fleet]` block, and OS user service.
+
+## Use Code Mode
+
+**Trusted clients only.** A Hub script has the full privileges of the service account, including file and network access. A worker deadline is not a sandbox and does not cancel work already dispatched. Keep the service on loopback or behind authenticated HTTPS. `VPS_MCP_AUTH_MODE=none` is only for isolated loopback use. Keep the Hub data directory private on local disk; it contains receipts, agent results and OAuth data. Use the same Hub and data directory for recovery, not a different replica.
+
+- **Antigravity CLI**: `agy mcp add --type http fleet https://hub.example/mcp` and authenticate with the Hub. Only one MCP tool, `codemode`, is advertised.
+- **Gemini app**: where custom MCP apps are [available for the account](https://support.google.com/gemini/answer/17209137), configure the public HTTPS `/mcp` URL and [OAuth](https://developers.google.com/connected-apps/mcp/oauth). Check the exact client redirect, issuer, consent, tool listing and a read-only call before enabling writes. A private hostname or a local Pi token is not an OAuth setup. This route has not been verified with a live Gemini account.
+- **Pi**: use the companion `pi-agent-config` extension with `PI_VPS_URL=https://hub.example` and `PI_VPS_TOKEN` set to a bearer access token. A native client posts JSON `{ "name": "catalog" }` to `/v1/operations` for schema version 1, then `{ "name": "hosts", "input": {} }` etc. No second evaluator or second MCP Code Mode tool in Pi.
+
+This replaces `vps.target(...)`, `vps.help(...)` and the positional SDK. Upgrade the Hub and agents before relying on workspace, job receipts or summaries. An old agent can still answer `hostname` but reject `job.submit`. Never retry via an unkeyed fallback.
+
+Use the same JS body on both hosts. `return await api('vps.exec','ops')` gives focused help. `tools.vps.hosts({})` reads inventory without contacting every peer; `probe:true` checks live health. `local` always means **the Hub machine**. Batch results preserve order, including offline targets and nonzero exits.
+
+```js
+const {items} = await tools.vps.exec({targets:['edge-a','edge-b'], argv:['hostname']})
+return items.map(r => [r.target, r.exit_code, r.error ?? r.stdout.trim()])
+```
+
+Hub-only JS can use Bun APIs, frozen `inputs`, `text()` and `console.log()`. Return small JSON projections. The MCP worker defaults to 30 seconds, 96 operation calls and 24 KiB of text. Larger results include a truncation notice. `tools.vps.image` attaches the image on MCP; in Pi use `image(result.image)`.
+
+### Reuse scripts and run project checks
+
+Set `VPS_MCP_RECIPES_FILE` to a trusted JSON file on the Hub and restart. Nothing is loaded from project directories automatically. Use physical paths (`pwd -P`), not symlink aliases. Example:
+
+```json
+{
+  "gpuTargets": ["edge-a", "edge-b"],
+  "scripts": {
+    "versions": {"file":"/srv/fleet/versions.js", "description":"Bun versions; args.targets is a list of nodes"}
+  },
+  "suites": {
+    "verify": {
+      "description":"Run project tests against a dirty checkout",
+      "source":"local", "repo":"/home/dev/code/demo", "destRepo":"/data/code/demo",
+      "targets":["edge-a","edge-b"], "argv":["bun","test"]
+    }
+  }
+}
+```
+
+The `scripts` files are JS function bodies like MCP input, not shell commands or modules. They are read once at startup (64 KiB each), run on the Hub, and cannot call another saved script. For example `/srv/fleet/versions.js`:
+
+```js
+const {items} = await tools.vps.exec({targets: inputs.targets, argv:['bun','--version']})
+return items.map(r => [r.target, r.error ?? r.stdout.trim()])
+```
+
+Call `tools.ops.recipes({})` to list names, `tools.ops.script({name:'versions',args:{targets:['edge-a']}})` for `{value}` or a truncation report, and `tools.ops.gpu({})` for configured GPUs. Keep larger project logic in normal versioned TypeScript, e.g. `argv: ["bun", "scripts/verify.ts"]`.
+
+```js
+return tools.ops.check({suite:'verify', key:'demo-042', timeoutSec:12})
+// If still running, even after reconnect:
+// return tools.ops.collect({key:'demo-042', timeoutSec:12})
+```
+
+`check` captures one version, verifies private detached copies on the configured targets and submits independent jobs. Omit `timeoutSec` for just the launch receipt. Reusing the same key and suite returns the original receipt, not a fresh snapshot. Use a new key only for a deliberate new run. `collect` reconciles the original IDs and includes failure excerpts. Check `ok`, not just `done`. Missing evidence or a lost transport is not proof that work never started.
+
+- Source: Linux Git checkout or linked worktree. Captures current tracked file contents (not a second staged version); explicitly list new files in suite `include`, including new staged files. Ignored additions, sensitive patterns, submodules, symlinks, binary changes and changing inputs are rejected. Review what is sent; pattern checks cannot identify every secret. Max 512 changed paths (256 explicit additions), 1 MiB of change JSON, 120 KiB compressed including base64. No stash, commit, push or fetch.
+- Destination: ordinary Git clone with the exact base objects already present; `destRepo` defaults to `repo`. The separate `<destRepo>-wt/snapshot-*` borrows those objects. Keep them reachable while using it. Install dependencies within your own verification command if needed. Heavy suites require executable `heavy-build` and disk-backed job storage; each gets a private `TMPDIR`. Only set `heavy:false` for light work.
+- `tools.vps.prepare` exposes capture and fanout separately. After inspecting results, `tools.vps.cleanup({target,repo,cwd,snapshot})` uses the **destination** repo, returned cwd and snapshot. Only an unchanged, idle, owned copy can be removed. Build artifacts may require manual inspection. `tools.vps.worktree` manages named Git lanes separately and never deletes their branch.
+- `tools.vps.spawn({target,key,argv,heavy:true})` starts a detached command; `lookup({target,key})` recovers its ID. `wait` expiring does not stop the command. `summary({target,id})` preserves small logs and excerpts larger ones. RTK views (`filter:'pytest'`, `'cargo-test'`, `'git-log'`, `'grep'`) are opt-in; check `lossy`, `truncated` and `fallback`. Page original UTF-8 logs with `logs({target,id,offset})` until `nextOffset === -1`. No filter changes exit status.
+
+### Agent tasks
+
+Use `tools.vps.providers({target})` and `tools.vps.models({target,provider})` first. `agent_start({target,provider,model,cwd,prompt,key})` creates a dedicated session; `model` and `cwd` are optional. Each submission can cost money. Both Paseo host flags `tools.enabled` and `mcp.injectIntoAgents` must be explicitly `false`. The Hub never edits them, automatically grants a permission, or sends another prompt, steer or synthetic user message. A live tool in the projected timeline prevents a partial answer from being frozen as complete.
+
+Recover by `agent_lookup({key})`, then use `agent_status({id})` and `agent_result({id})`. Inspect `blocked` rather than blindly submitting again. `agent_stop({id})` explicitly requests cancellation; check observed settlement. Disconnecting a caller is not cancellation. The Pi external-job bridge is optional and uses native completion notifications. No cloud background wake is assumed.
 
 ## Fleet dashboard
 
@@ -51,14 +118,11 @@ admin-authenticated hub on shared hosts. No polls run while the page is closed.
 `VPS_MCP_PEERS_FILE` accepts `localSocket`, `endpoints`, or legacy `sshHosts` +
 `remoteSocket` entries. SSH requires an existing trusted host key. The hub probes a new
 forward before dispatch, and does not replay a submitted write when the connection breaks.
-Inspect the original job/agent before retrying. Use `return vps.help('target')` (or `'pi'`,
-`'net'`) for the full Code Mode signatures.
+Inspect the original job/agent before retrying.
 
-`pi.wait` returns `ready` on settlement, a pending decision (`attentionIds`), or unknown
+`tools.vps.session_wait` returns `ready` on settlement, a pending decision (`attentionIds`), or unknown
 state (`unknownIds`). `done` only describes the requested any/all settlement condition, not
-success. Check `agents[].status` and `lastError` even when `done` is true. Managed spawns
-allow routine tool permissions by default; `autoApprove:false` opts out. A question always
-needs an answer. The default does not grant control of arbitrary preexisting sessions.
+success. Check `agents[].status` and `lastError` even when `done` is true. Existing sessions are observed, not controlled.
 
 ```sh
 TMPDIR="$HOME/code/.tmp" bun bin/vps-pi-wait.ts --target local --timeout 300 --notify AGENT_ID
@@ -72,7 +136,7 @@ conversation text. Stopping the observer does not stop the job. This does not re
 
 - `VPS_MCP_HOST`, `VPS_MCP_PORT`, `VPS_MCP_PUBLIC_URL`, `VPS_MCP_AUTH_MODE` (`oauth` | `none`)
 - `VPS_MCP_DATA_DIR`, `VPS_AGENT_SOCKET`, `VPS_DEFAULT_CWD`, `VPS_HEAVY_BUILD_CMD`
-- `VPS_MCP_ADMIN_SECRET`, `PASEO_ENDPOINT`
+- `VPS_MCP_ADMIN_SECRET`, `PASEO_ENDPOINT`, `VPS_MCP_RECIPES_FILE`, `VPS_MCP_PEERS_FILE`
 - `FLEET_HUB_HOST`, `FLEET_HUB_PORT`, `FLEET_LLM_GUARD_PORT`, `VPS_MCP_CLIPROXY_ENDPOINT`, `CLIPROXY_MGMT_SECRET`
 
 ## Release process
@@ -90,10 +154,13 @@ Paseo integration test remains a workstation check, not a hosted-runner dependen
 export TMPDIR="$HOME/code/.tmp"
 mkdir -p "$TMPDIR"
 bun run typecheck
-bun test
-shellcheck scripts/enroll.sh scripts/cutover.sh scripts/rollback.sh
-bun run budget
+bun test --timeout 30000 $(find tests -name '*.test.ts' ! -name pi-live.test.ts | sort)
+# On a signed-in workstation: bun test tests/pi-live.test.ts
+shellcheck scripts/{enroll,cutover,rollback,verify-release}.sh
+bun run budget   # src: 6,000-line design target; 7,000 hard ceiling
 bun run build
+bun run build:bin
+bash scripts/verify-release.sh
 ```
 
 Outputs land in `dist/vps-mcp.js`, `dist/fleet-hub.js`, and AOT-trimmed `dist/fleet-agent`.

@@ -143,7 +143,7 @@ test("accepts production OAuth database rows without reauthorization", async () 
 });
 
 describe("PiSupervisor", () => {
-  test("tracks managed sessions and forwards permission selections", async () => {
+  test("read-only supervisor cannot mutate a session, even with a known id", async () => {
     const calls: any[] = [];
     const agent = { id: "managed", status: "running", pendingPermissions: [{ id: "p" }] };
     const driver = {
@@ -162,18 +162,10 @@ describe("PiSupervisor", () => {
       close: () => {},
     };
     const supervisor = new PiSupervisor(base, { driverFactory: () => driver });
-    await supervisor.dispatch("spawn", [{}]);
-    expect(await supervisor.handlePermissionRequest("managed", { type: "tool", requestId: "r" }))
-      .toBe(true);
-    expect(await supervisor.handlePermissionRequest("external", { type: "tool" })).toBe(false);
-    expect(await supervisor.handlePermissionRequest("managed", { type: "question" })).toBe(false);
-    await supervisor.dispatch("permit", ["managed", { requestId: "p", behavior: "allow",
-      selectedActionId: "action", updatedInput: { answer: 1 } }]);
-    expect(calls[1].response.selectedActionId).toBe("action");
-    expect(calls[1].response.updatedInput).toEqual({ answer: 1 });
-    await supervisor.dispatch("stop", ["managed"]);
-    expect(calls.at(-1)).toEqual({ action: "stop", id: "managed" });
-    expect(calls.some((call) => call.action === "archive")).toBe(false);
+    for (const action of ["spawn", "send", "steer", "followUp", "permit", "stop", "configure"]) {
+      await expect(supervisor.dispatch(action, ["managed"])).rejects.toThrow("Unsupported");
+    }
+    expect(calls).toEqual([]);
     await expect(supervisor.dispatch("models", [{ target: "unconfigured-edge" }]))
       .rejects.toThrow("Paseo endpoint not configured for target: unconfigured-edge");
     supervisor.close();

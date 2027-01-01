@@ -14,6 +14,7 @@ type UnixState = {
   socket?: LocalSocket; connecting?: Promise<LocalSocket>; ssh?: Bun.Subprocess;
 };
 const READ_ONLY_RPC = new Set([
+  "job.lookup", "job.summary",
   "fs.read", "fs.image", "fs.grep", "fs.find", "fs.agents", "fs.skills", "fs.skill",
   "job.list", "job.status", "job.logs", "job.wait", "sys.probe", "net.status", "net.proxies",
 ]);
@@ -202,9 +203,10 @@ export class RpcHub {
           if (this.closed || !existsSync(unix)) throw new Error("SSH unavailable");
         }
         let buffer = "";
+        const decoder = new TextDecoder();
         sock = await Bun.connect({ unix, socket: {
           data: (s, d) => {
-            const rows = (buffer + d.toString()).split("\n");
+            const rows = (buffer + decoder.decode(d, { stream: true })).split("\n");
             buffer = rows.pop() ?? "";
             for (const row of rows) if (row.trim()) this.resolveResponse(row, s);
           },

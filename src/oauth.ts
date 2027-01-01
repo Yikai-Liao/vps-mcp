@@ -36,10 +36,14 @@ export class OAuthProvider {
     this.authFile = join(config.dataDir, "auth-config.json");
     this.sqlitePath = join(config.dataDir, "oauth.sqlite");
     this.codeDb = new Database(join(config.dataDir, "oauth-codes.sqlite"));
-    this.codeDb.exec("PRAGMA busy_timeout = 1000");
-    this.codeDb.run(
-      "CREATE TABLE IF NOT EXISTS used_codes (jti TEXT PRIMARY KEY, exp INTEGER NOT NULL)",
-    );
+    // Hub and Fleet may perform first boot concurrently. Reserve the write lock before
+    // inspecting the schema; upgrading two simultaneous read locks can bypass busy_timeout.
+    this.codeDb.exec("PRAGMA busy_timeout = 3000");
+    this.codeDb.transaction(() => {
+      this.codeDb.run(
+        "CREATE TABLE IF NOT EXISTS used_codes (jti TEXT PRIMARY KEY, exp INTEGER NOT NULL)",
+      );
+    }).immediate();
     if (config.adminSecret) this.knownSecrets.add(config.adminSecret);
   }
   close(): void {

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { sha256Hex } from "../src/config.ts";
@@ -59,18 +59,20 @@ afterAll(async () => {
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
-async function callRaw(code: string, maxOutputBytes?: number) {
+type CodeModeOptions = { max_output_bytes?: number; timeout_ms?: number };
+
+async function callRaw(code: string, options: CodeModeOptions = {}) {
   const response = await fetch(`http://127.0.0.1:${http.port}/mcp`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "codemode", arguments: { code, max_output_bytes: maxOutputBytes } } }),
+      params: { name: "codemode", arguments: { code, ...options } } }),
   });
   return await response.json() as any;
 }
 
-async function call(code: string, maxOutputBytes?: number) {
-  const body = await callRaw(code, maxOutputBytes);
+async function call(code: string, options?: CodeModeOptions) {
+  const body = await callRaw(code, options);
   return {
     ok: !body.result.isError,
     error: body.result.isError ? body.result.content[0].text as string : undefined,
@@ -86,7 +88,7 @@ describe("real agent codemode RPC", () => {
     );
     await Bun.write(join(workspace, "pixel.png"), png);
     const response = await callRaw(`
-      await vps.target("local").image("pixel.png", { cwd: ${JSON.stringify(workspace)} });
+      await tools.vps.image({ target: "local", cwd: ${JSON.stringify(workspace)}, path: "pixel.png" });
       return { ok: true };
     `);
     const image = response.result.content.find((item: any) => item.type === "image");
@@ -109,8 +111,9 @@ describe("real agent codemode RPC", () => {
     });
     let online = false;
     for (let i = 0; i < 150; i++) {
-      const result = await call("return { targets: await vps.targets() };");
-      if ((JSON.parse(result.output).targets as any[]).some((target: any) => target.name === "edge1" && target.online)) {
+      const result = await call("return await tools.vps.hosts({ probe: true });");
+      const { items } = JSON.parse(result.output);
+      if (items.some((host: { name: string; online: boolean }) => host.name === "edge1" && host.online)) {
         online = true;
         break;
       }
@@ -119,45 +122,67 @@ describe("real agent codemode RPC", () => {
     expect(online).toBe(true);
     const result = await call(`
       const big = "x".repeat(48000);
-      await vps.target("edge1").write("big.txt", big);
-      const bigRead = await vps.target("edge1").read("big.txt");
-      const exec = await vps.target("edge1").exec("echo edge-ok");
-      const job = await vps.jobs.spawn("edge1", "printf EDGEJOB");
-      await vps.jobs.wait(job.id, { target: "edge1", timeoutSec: 5 });
-      const logs = await vps.jobs.logs(job.id);
+      await tools.vps.write({ target: "edge1", path: "big.txt", content: big });
+      const bigRead = await tools.vps.read({ target: "edge1", path: "big.txt" });
+      const exec = await tools.vps.exec({ targets: ["edge1"], argv: ["sh", "-c", "echo edge-ok"] });
+      const job = await tools.vps.spawn({
+        target: "edge1", key: "rpc-edge-output", argv: ["sh", "-c", "printf EDGEJOB"],
+      });
+      await tools.vps.wait({ target: "edge1", ids: [job.id], timeoutSec: 5 });
+      const logs = await tools.vps.logs({ target: "edge1", id: job.id });
       return { bigLen: bigRead.content.length, exec, job, logs };
     `);
     const parsed = JSON.parse(result.output);
     expect(parsed.bigLen).toBe(48000);
-    expect(parsed.exec.stdout.trim()).toBe("edge-ok");
+    expect(parsed.exec.items).toHaveLength(1);
+    expect(parsed.exec.items[0]).toMatchObject({ target: "edge1", exit_code: 0 });
+    expect(parsed.exec.items[0].stdout.trim()).toBe("edge-ok");
+    expect(parsed.job.target).toBe("edge1");
     expect(parsed.logs).toMatchObject({
       id: parsed.job.id, text: "EDGEJOB", totalBytes: 7, nextOffset: -1,
     });
   });
-  test("target defaults to local", async () => {
-    const result = await call("return await vps.target().exec('echo default-local');");
+
+  test("exec reaches the explicit local target with its default cwd", async () => {
+    const result = await call(`
+      return await tools.vps.exec({ targets: ["local"], argv: ["sh", "-c", "echo default-local; pwd"] });
+    `);
     expect(result.ok).toBe(true);
-    expect(result.output).toContain("default-local");
+    const { items } = JSON.parse(result.output);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      target: "local", exit_code: 0, stderr: "", timed_out: false, truncated: false,
+    });
+    expect(items[0].stdout.trim().split("\n")).toEqual(["default-local", await realpath(workspace)]);
   });
 
-  test("targets and filesystem operations", async () => {
+  test("hosts and filesystem operations", async () => {
     const result = await call(`
-      const t = await vps.targets();
-      const target = vps.target("local");
-      await target.write("sample.txt", "alpha\\nbeta\\n", { cwd: ${JSON.stringify(workspace)} });
-      const read = await target.read("sample.txt", { cwd: ${JSON.stringify(workspace)} });
-      await target.edit("sample.txt", [{ oldText: "beta", newText: "gamma" }], { cwd: ${JSON.stringify(workspace)} });
-      const edited = await target.read("sample.txt", { cwd: ${JSON.stringify(workspace)} });
-      const grep = await target.grep("gamma", ".", { cwd: ${JSON.stringify(workspace)} });
-      await target.write("sub/nested.txt", "nested", { cwd: ${JSON.stringify(workspace)} });
-      const find = await target.find("*.txt", ".", { cwd: ${JSON.stringify(workspace)} });
-      const exec = await target.exec("pwd", { cwd: ${JSON.stringify(workspace)} });
-      const agents = await target.agents(${JSON.stringify(workspace)});
-      return { t, read, edited, grep, find, exec, agents };
+      const cwd = ${JSON.stringify(workspace)};
+      const local = { target: "local", cwd };
+      const hosts = await tools.vps.hosts({ probe: true });
+      await tools.vps.write({ ...local, path: "sample.txt", content: "alpha\\nbeta\\n" });
+      const read = await tools.vps.read({ ...local, path: "sample.txt" });
+      await tools.vps.edit({
+        ...local, path: "sample.txt", edits: [{ oldText: "beta", newText: "gamma" }],
+      });
+      const edited = await tools.vps.read({ ...local, path: "sample.txt" });
+      const grep = await tools.vps.grep({ ...local, pattern: "gamma", path: "." });
+      await tools.vps.write({ ...local, path: "sub/nested.txt", content: "nested" });
+      const find = await tools.vps.find({ ...local, glob: "*.txt", path: "." });
+      const exec = await tools.vps.exec({ targets: ["local"], argv: ["sh", "-c", "pwd"], cwd });
+      const agents = await tools.vps.agents(local);
+      return { hosts, read, edited, grep, find, exec, agents };
     `);
     if (!result.ok) throw new Error(result.error);
-    expect(result.output).toContain("gamma");
-    expect(result.output).toContain("sub/nested.txt");
+    const parsed = JSON.parse(result.output);
+    expect(parsed.hosts.items).toContainEqual(expect.objectContaining({ name: "local", online: true }));
+    expect(parsed.read.content).toBe("alpha\nbeta\n");
+    expect(parsed.edited.content).toBe("alpha\ngamma\n");
+    expect(parsed.grep.text).toContain("sample.txt:2:gamma");
+    expect(parsed.find.paths).toContain("sub/nested.txt");
+    expect(parsed.exec.items[0].stdout.trim()).toBe(await realpath(workspace));
+    expect(parsed.agents.cwd).toBe(workspace);
   });
 
   test("codemode validates options, supports recursive find and separates logs", async () => {
@@ -166,19 +191,26 @@ describe("real agent codemode RPC", () => {
     await Bun.write(join(workspace, "deep/a/b/example.py"), "hello\nworld");
     await Bun.write(join(workspace, ".git/objects/hidden.py"), "hidden");
     const result = await call(`
-      const target = vps.target("local", {cwd: ${JSON.stringify(workspace)}});
-      const found = await target.find("**/*.py", ".", {includeHidden:true, respectGitignore:false});
+      const local = { target: "local", cwd: ${JSON.stringify(workspace)} };
+      const found = await tools.vps.find({
+        ...local, glob: "**/*.py", path: ".", includeHidden: true, respectGitignore: false,
+      });
       let error;
-      try { await target.read("deep/a/b/example.py", {startLine: 2}); } catch (e) { error = e.message; }
+      try {
+        await tools.vps.read({ ...local, path: "deep/a/b/example.py", startLine: 2 });
+      } catch (e) {
+        error = e.message;
+      }
       console.log("diagnostic");
-      return {found, error, keys: Object.keys(target)};
+      return { found, error, keys: Object.keys(tools.vps) };
     `);
     expect(result.ok).toBe(true);
     const parsed = JSON.parse(result.output);
     expect(parsed.logs).toEqual(["diagnostic"]);
-    expect(parsed.result.found).toContain("deep/a/b/example.py");
-    expect(parsed.result.found).not.toContain(".git/objects/hidden.py");
-    expect(parsed.result.error).toContain('unknown option "startLine"');
+    expect(parsed.result.found.paths).toContain("deep/a/b/example.py");
+    expect(parsed.result.found.paths).not.toContain(".git/objects/hidden.py");
+    expect(parsed.result.error).toContain("startLine");
+    expect(parsed.result.error).toContain("offset");
     expect(parsed.result.keys).toContain("read");
   });
 
@@ -190,39 +222,61 @@ describe("real agent codemode RPC", () => {
 
   test("grep errors, cwd option types, and execution timeout are explicit", async () => {
     const result = await call(`
-      const target = vps.target("local", {cwd: ${JSON.stringify(workspace)}});
+      const cwd = ${JSON.stringify(workspace)};
+      const exec = { targets: ["local"], argv: ["sh", "-c", "true"] };
       const errors = [];
-      for (const action of [() => target.grep("[", "."), () => target.exec("true", 123), () => target.exec("true", {timeoutSec: 60})]) {
+      for (const action of [
+        () => tools.vps.grep({ target: "local", pattern: "[", path: ".", cwd }),
+        () => tools.vps.exec({ ...exec, cwd: 123 }),
+        () => tools.vps.exec({ ...exec, cwd, timeoutSec: 0 }),
+        () => tools.vps.exec({ ...exec, cwd, timeoutSec: 60 }),
+      ]) {
         try { await action(); } catch (error) { errors.push(error.message); }
       }
       return errors;
     `);
     expect(result.ok).toBe(true);
     const errors = JSON.parse(result.output);
-    expect(errors).toHaveLength(3);
-    expect(errors[1]).toContain("options must be an object");
-    expect(errors[2]).toContain("1 to 18");
+    expect(errors).toHaveLength(4);
+    expect(errors[0]).toMatch(/regex|unclosed/i);
+    expect(errors[1]).toContain("cwd");
+    expect(errors[1]).toContain("string");
+    expect(errors[2]).toContain("timeoutSec");
+    expect(errors[2]).toMatch(/\b1\b/);
+    expect(errors[3]).toContain("timeoutSec");
+    expect(errors[3]).toMatch(/\b18\b/);
   });
 
   test("read truncates on line boundaries", async () => {
     const line = "中".repeat(12000);
     await Bun.write(join(workspace, "utf8-lines.txt"), `${line}\n${line}\nend`);
-    const result = await call(`return await t.read("utf8-lines.txt");`, 120000);
+    const result = await call(`
+      return await tools.vps.read({ target: "local", path: "utf8-lines.txt" });
+    `, { max_output_bytes: 120000 });
     const parsed = JSON.parse(result.output);
     expect(parsed.content).toBe(line);
     expect(parsed.toLine).toBe(1);
     expect(parsed.truncated).toBe(true);
   });
 
-  test("bound cwd applies to agents and skills discovery", async () => {
+  test("explicit cwd applies to agents and skills discovery", async () => {
     const folder = join(workspace, "bound");
-    await mkdir(join(folder, ".agents", "skills", "sample"), {recursive: true});
+    const skillFile = join(folder, ".agents", "skills", "sample", "SKILL.md");
+    await mkdir(join(folder, ".agents", "skills", "sample"), { recursive: true });
     await Bun.write(join(folder, "AGENTS.md"), "BOUND_CWD_TEST");
-    await Bun.write(join(folder, ".agents", "skills", "sample", "SKILL.md"), "---\nname: sample\ndescription: sample\n---\n");
-    const result = await call(`const target = vps.target("local", {cwd: ${JSON.stringify(folder)}}); return {agents:await target.agents(), skills:await target.skills(), skill:await target.skill("sample")};`);
+    await Bun.write(skillFile, "---\nname: sample\ndescription: sample\n---\n");
+    const result = await call(`
+      const local = { target: "local", cwd: ${JSON.stringify(folder)} };
+      const agents = await tools.vps.agents(local);
+      const skills = await tools.vps.skills(local);
+      const skill = await tools.vps.skill({ ...local, name: "sample" });
+      return { agents, skills, skill };
+    `);
     expect(result.ok).toBe(true);
-    expect(result.output).toContain("BOUND_CWD_TEST");
-    expect(result.output).toContain("sample");
+    const { agents, skills, skill } = JSON.parse(result.output);
+    expect(agents.files).toContainEqual({ path: join(folder, "AGENTS.md"), content: "BOUND_CWD_TEST" });
+    expect(skills.items).toContainEqual(expect.objectContaining({ name: "sample", skillFile }));
+    expect(skill).toMatchObject({ name: "sample", path: skillFile });
   });
 
   test("search optional path and ignore rules", async () => {
@@ -233,17 +287,31 @@ describe("real agent codemode RPC", () => {
     await Bun.write(join(folder, ".hidden"), "needle");
     await Bun.write(join(folder, "ignored.txt"), "needle");
     await Bun.write(join(folder, "visible.py"), "needle\nneedle");
-    const result = await call(`const q=vps.target("local",{cwd:${JSON.stringify(folder)}}); return {find:await q.find("*",{limit:2}),grep:await q.grep("needle",{glob:"*.py",limit:1})};`);
+    const result = await call(`
+      const local = { target: "local", cwd: ${JSON.stringify(folder)} };
+      const find = await tools.vps.find({ ...local, glob: "*", limit: 2 });
+      const grep = await tools.vps.grep({ ...local, pattern: "needle", glob: "*.py", limit: 1 });
+      return { find, grep };
+    `);
     expect(result.ok).toBe(true);
-    const parsed=JSON.parse(result.output);
-    expect(parsed.find).toEqual(["visible.py"]);
-    expect(parsed.grep).toBe("visible.py:1:needle");
+    const parsed = JSON.parse(result.output);
+    expect(parsed.find.paths).toEqual(["visible.py"]);
+    expect(parsed.grep.text).toBe("visible.py:1:needle");
   });
 
   test("job target and elapsed duration remain stable", async () => {
-    const result = await call(`const j=await t.spawn(["sh","-c","echo ok"]); await vps.jobs.wait(j.id,{timeoutSec:3}); const a=await vps.jobs.get(j.id); await new Promise(r=>setTimeout(r,1100)); const b=await vps.jobs.get(j.id); return {a,b};`);
+    const result = await call(`
+      const job = await tools.vps.spawn({
+        target: "local", key: "rpc-stable-duration", argv: ["sh", "-c", "echo ok"],
+      });
+      await tools.vps.wait({ target: "local", ids: [job.id], timeoutSec: 3 });
+      const a = await tools.vps.job({ target: "local", id: job.id });
+      await new Promise(r => setTimeout(r, 1100));
+      const b = await tools.vps.job({ target: "local", id: job.id });
+      return { a, b };
+    `);
     expect(result.ok).toBe(true);
-    const {a,b}=JSON.parse(result.output);
+    const { a, b } = JSON.parse(result.output);
     expect(a.target).toBe("local");
     expect(b.elapsedMs).toBe(a.elapsedMs);
     expect(b.startedAt).toBeGreaterThan(0);
@@ -261,14 +329,24 @@ describe("real agent codemode RPC", () => {
     expect(summary.truncated).toBe(true);
     expect(summary.originalBytes).toBeGreaterThan(24576);
     expect(summary.fields[0].key).toBe("data");
-    const run = await call(`return await t.run(["sh", "-c", "printf READY; sleep 2"], {timeoutSec:1});`);
+    const run = await call(`
+      return await tools.vps.run({
+        target: "local", key: "rpc-bounded-run", argv: ["sh", "-c", "printf READY; sleep 2"], timeoutSec: 1,
+      });
+    `);
     expect(run.ok).toBe(true);
-    const job=JSON.parse(run.output);
+    const job = JSON.parse(run.output);
     expect(job.waitExpired).toBe(true);
     expect(job.jobId).toBeTruthy();
-    await call(`await vps.jobs.cancel(${JSON.stringify(job.jobId)});`);
-    const help = await call(`return vps.help("pi");`);
-    expect(help.output).toContain("vps.pi.list");
+    const cancelled = await call(`
+      return await tools.vps.cancel({ target: "local", id: ${JSON.stringify(job.jobId)} });
+    `);
+    expect(cancelled.ok).toBe(true);
+    const help = await call("return await api('vps.session_wait')");
+    expect(help.ok).toBe(true);
+    const signature = help.output.split("\n")[0];
+    expect(signature).toMatch(/^tools\.vps\.session_wait\(\{/);
+    expect(signature).toContain("ids:string[]");
   });
 
   test("reports runtime source line", async () => {
@@ -277,10 +355,12 @@ describe("real agent codemode RPC", () => {
     expect(result.error).toContain("line 2");
   });
 
-  test("jobs.wait rejects unknown options before waiting", async () => {
-    const result = await call(`await vps.jobs.wait("unknown", {timeoutMs: 5});`);
+  test("vps.wait rejects unknown parameters before waiting", async () => {
+    const result = await call(`
+      await tools.vps.wait({ target: "local", ids: ["unknown"], timeoutMs: 5 });
+    `);
     expect(result.ok).toBe(false);
-    expect(result.error).toContain('unknown option "timeoutMs"');
+    expect(result.error).toContain("timeoutMs");
     expect(result.error).toContain("timeoutSec");
   });
 
@@ -303,9 +383,9 @@ describe("real agent codemode RPC", () => {
       throw new Error(add.stderr.toString() + commit.stderr.toString());
     }
     const result = await call(`
-      const t = vps.target();
-      const ensured = await t.worktree.ensure(${JSON.stringify(repo)}, "test-lane");
-      const removed = await t.worktree.remove(${JSON.stringify(repo)}, "test-lane");
+      const local = { target: "local", repo: ${JSON.stringify(repo)}, lane: "test-lane" };
+      const ensured = await tools.vps.worktree({ ...local, action: "ensure" });
+      const removed = await tools.vps.worktree({ ...local, action: "remove" });
       return { ensured, removed };
     `);
     expect(result.ok).toBe(true);
@@ -319,13 +399,18 @@ describe("real agent codemode RPC", () => {
 
   test("jobs spawn, wait, logs, and cancel", async () => {
     const result = await call(`
-      const t = vps.target();
-      const job = await t.spawn("printf READY; sleep 5");
-      const waited = await vps.jobs.wait([job.id], { untilPattern: "READY", timeoutSec: 4 });
-      const logs = await vps.jobs.logs(job.id);
-      const running = await t.spawn("sleep 30");
-      const cancelled = await vps.jobs.cancel(running.id);
-      return { job, waited, logs, cancelled };
+      const job = await tools.vps.spawn({
+        target: "local", key: "rpc-job-ready", argv: ["sh", "-c", "printf READY; sleep 5"],
+      });
+      const waited = await tools.vps.wait({
+        target: "local", ids: [job.id], untilPattern: "READY", timeoutSec: 4,
+      });
+      const logs = await tools.vps.logs({ target: "local", id: job.id });
+      const running = await tools.vps.spawn({
+        target: "local", key: "rpc-job-cancel", argv: ["sh", "-c", "sleep 30"],
+      });
+      const cancelled = await tools.vps.cancel({ target: "local", id: running.id });
+      return { job, waited, logs, running, cancelled };
     `);
     expect(result.ok).toBe(true);
     expect(result.output).toContain("READY");
@@ -337,13 +422,26 @@ describe("real agent codemode RPC", () => {
       done: true, waitExpired: false, matched: true,
       matchedJobId: parsed.job.id, matchedLine: "READY",
     });
+    expect(parsed.cancelled).toMatchObject({ id: parsed.running.id, status: "cancelled" });
   });
 
-  test("enforces t.run timeout headroom, reports logsBytes on truncation, and discovers uncached job targets", async () => {
-    const badRun = await call(`return await t.run("echo hi", { timeoutSec: 30 });`);
+  test("run timeout headroom, truncated log bytes, and uncached job targets", async () => {
+    const badRun = await call(`
+      return await tools.vps.run({
+        target: "local", key: "rpc-run-range", argv: ["sh", "-c", "echo hi"], timeoutSec: 30,
+      });
+    `);
     expect(badRun.ok).toBe(false);
-    expect(badRun.error).toContain("RangeError");
-    expect(badRun.error).toContain("below codemode timeout_ms");
+    expect(badRun.error).toContain("timeoutSec");
+    expect(badRun.error).toMatch(/\b24\b/);
+
+    const noHeadroom = await call(`
+      return await tools.vps.run({
+        target: "local", key: "rpc-run-headroom", argv: ["sh", "-c", "echo hi"], timeoutSec: 4,
+      });
+    `, { timeout_ms: 4000 });
+    expect(noHeadroom.ok).toBe(false);
+    expect(noHeadroom.error).toContain("timeoutSec");
 
     const loud = await call(`console.log("L".repeat(26000)); return { ok: true };`);
     expect(loud.ok).toBe(true);
@@ -352,11 +450,18 @@ describe("real agent codemode RPC", () => {
     expect(summary.logCount).toBe(1);
     expect(summary.logsBytes).toBeGreaterThan(24576);
 
-    // Uncached job target discovery across nodes (simulating Hub restart)
-    const spawned = await call(`return await vps.target("edge1").spawn("printf DISCOVER_ME");`);
+    // The internal facade can discover uncached job targets across nodes after a Hub restart.
+    const spawned = await call(`
+      return await tools.vps.spawn({
+        target: "edge1", key: "rpc-uncached-job", argv: ["sh", "-c", "printf DISCOVER_ME"],
+      });
+    `);
     expect(spawned.ok).toBe(true);
     const edgeJob = JSON.parse(spawned.output);
-    await call(`await vps.jobs.wait(${JSON.stringify(edgeJob.id)}, { target: "edge1", timeoutSec: 4 });`);
+    const waited = await call(`
+      return await tools.vps.wait({ target: "edge1", ids: [${JSON.stringify(edgeJob.id)}], timeoutSec: 4 });
+    `);
+    expect(waited.ok).toBe(true);
 
     const { TargetFacade } = await import("../src/target.ts");
     const freshFacade = new TargetFacade(app.config, app.hub);
@@ -366,31 +471,47 @@ describe("real agent codemode RPC", () => {
     expect(discoveredLogs.text).toBe("DISCOVER_ME");
   });
 
-  test("exposes isolated vps.net / t.net policy SDK and blocks Zone-0 LAN/EasyTier hijacking", async () => {
+  test("exposes vps.net policy and blocks Zone-0 LAN/EasyTier hijacking", async () => {
+    const help = await call("return await api('vps.net')");
+    expect(help.ok).toBe(true);
+    const signature = help.output.split("\n")[0];
+    expect(signature).toMatch(/^tools\.vps\.net\(\{/);
+    expect(signature).toContain("action:");
+    expect(signature).toContain('"policy"');
+    expect(signature).toContain("args?:unknown[]");
+    expect(help.output).toContain("Zone-0 CIDRs");
+
     const res = await call(`
-      const help = vps.help("net");
-      await vps.net.upsertLane({
-        id: "STREAM_JP", strategy: "url-test", filter: "(?i)(JP|日本)", localPort: 21018,
+      await tools.vps.net({
+        action: "upsertLane",
+        args: [{ id: "STREAM_JP", strategy: "url-test", filter: "(?i)(JP|日本)", localPort: 21018 }],
       });
-      await vps.net.upsertRule({
-        type: "DOMAIN-SUFFIX", match: "netflix.com", target: "STREAM_JP",
+      await tools.vps.net({
+        action: "upsertRule",
+        args: [{ type: "DOMAIN-SUFFIX", match: "netflix.com", target: "STREAM_JP" }],
       });
       const violations = [];
-      for (const fn of [
-        () => vps.net.upsertRule({ type: "IP-CIDR", match: "10.146.0.0/24", target: "PROXY" }),
-        () => vps.net.upsertRule({ type: "IP-CIDR", match: "100.64.0.0/10", target: "PROXY" }),
-        () => vps.net.upsertLane({ id: "BAD_PORT", strategy: "select", localPort: 8790 }),
-      ]) {
-        try { await fn(); } catch (e) { violations.push(e.message); }
+      for (const match of ["10.146.0.0/24", "100.64.0.0/10"]) {
+        try {
+          await tools.vps.net({ action: "upsertRule", args: [{ type: "IP-CIDR", match, target: "PROXY" }] });
+        } catch (e) {
+          violations.push(e.message);
+        }
       }
-      const policy = await vps.net.policy();
-      await vps.net.removeRule("netflix.com", "DOMAIN-SUFFIX");
-      await vps.net.removeLane("STREAM_JP");
-      return { help, laneIds: policy.lanes.map((l) => l.id), violations };
+      try {
+        await tools.vps.net({
+          action: "upsertLane", args: [{ id: "BAD_PORT", strategy: "select", localPort: 8790 }],
+        });
+      } catch (e) {
+        violations.push(e.message);
+      }
+      const { value: policy } = await tools.vps.net({ action: "policy", args: [] });
+      await tools.vps.net({ action: "removeRule", args: ["netflix.com", "DOMAIN-SUFFIX"] });
+      await tools.vps.net({ action: "removeLane", args: ["STREAM_JP"] });
+      return { laneIds: policy.lanes.map((l) => l.id), violations };
     `);
     expect(res.ok).toBe(true);
     const parsed = JSON.parse(res.output);
-    expect(parsed.help).toContain("Zone-0 CIDRs");
     expect(parsed.laneIds).toContain("STREAM_JP");
     expect(parsed.violations).toHaveLength(3);
     expect(parsed.violations[0]).toContain("Zone-0 violation");

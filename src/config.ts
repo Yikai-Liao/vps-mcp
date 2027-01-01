@@ -22,6 +22,7 @@ export interface AppConfig {
   readonly defaultTimeoutMs?: number; readonly maxTimeoutMs?: number;
   readonly accessTokenTtlSec?: number; readonly refreshTokenTtlSec?: number;
   readonly refreshGraceSec?: number; readonly peersFile?: string;
+  readonly recipesFile?: string;
   readonly peers?: readonly PeerConfig[]; readonly replicaUrls?: readonly string[];
 }
 const splitCsv = (raw?: string): string[] =>
@@ -58,6 +59,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     });
   }
   const host = env.VPS_MCP_HOST?.trim() || "127.0.0.1";
+  if (authMode === "none" && [host, ...meshHosts].some(
+    name => !["127.0.0.1", "localhost", "::1"].includes(name),
+  )) throw new Error("Unauthenticated MCP must bind to loopback only");
   let cliproxyApiKey = env.VPS_MCP_CLIPROXY_API_KEY?.trim() || "";
   if (!cliproxyApiKey) {
     try {
@@ -66,6 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     } catch {}
   }
   return {
+    recipesFile: env.VPS_MCP_RECIPES_FILE?.trim() || undefined,
     host, mcpHosts: [...new Set([host, ...meshHosts])], port: Number(env.VPS_MCP_PORT || 8790),
     fleetHost: env.FLEET_HUB_HOST?.trim() || "127.0.0.1",
     fleetPort: Number(env.FLEET_HUB_PORT || 8791),

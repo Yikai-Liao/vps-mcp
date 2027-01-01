@@ -15,8 +15,8 @@ test("PiSupervisor reads models and agents from the local Paseo daemon", async (
     };
     expect(models.provider).toBe("pi");
     expect(models.models.length).toBeGreaterThan(0);
-    expect(models.models.some((model) =>
-      model.id === "openai/gpt-6.2-sol" || model.modelId === "openai/gpt-6.2-sol")).toBe(true);
+    const sol = /^(openai|openai-codex)\/gpt-6\.2-sol$/;
+    expect(models.models.some(model => sol.test(model.id ?? model.modelId ?? ""))).toBe(true);
 
     const agents = await supervisor.dispatch("list", [{ limit: 5 }]) as PiAgentSummary[];
     expect(Array.isArray(agents)).toBe(true);

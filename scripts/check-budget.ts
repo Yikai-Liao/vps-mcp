@@ -1,14 +1,11 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 
-// Budget v0.5 (versioned from v0.4 MAX_TOTAL_LINES = 3050; baseline 7a3bc55 was 3,389 / 3,050).
-// Preserves MAX_CORE_LINES = 3050 on all core MCP + Bun Agent + Scheme A Mesh modules, while
-// adding an explicit 1,000-line budget for the v0.5 Zone-0/1/2 Net Policy, Mihomo Agent Net
-// driver, and Zero-CDN LAN-Rescue /fleet Web Control Plane authorized by the user.
+// v0.6: one runtime pool, including Workspace, Code Mode and external jobs.
+// 6000 is a design signal; 7000 is the agreed hard ceiling. Keep the breakdown visible.
 const MAX_COL = 100;
-const MAX_CORE_LINES = 3050;
-const MAX_CONTROL_PLANE_LINES = 1000;
-const MAX_TOTAL_LINES = MAX_CORE_LINES + MAX_CONTROL_PLANE_LINES;
+const TARGET = 6000;
+const MAX_TOTAL_LINES = 7000;
 const CONTROL_PLANE_FILES = new Set(["agent-net.ts", "enroll.ts", "net-policy.ts"]);
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -47,16 +44,13 @@ for (const f of files) {
 }
 
 const total = coreTotal + controlTotal;
-console.log(`CORE RUNTIME LINES:          ${coreTotal} / ${MAX_CORE_LINES}`);
-console.log(`CONTROL PLANE (v0.5) LINES:  ${controlTotal} / ${MAX_CONTROL_PLANE_LINES}`);
+console.log(`CORE RUNTIME LINES:          ${coreTotal}`);
+console.log(`CONTROL PLANE LINES:         ${controlTotal}`);
 console.log(`TOTAL RUNTIME LINES:         ${total} / ${MAX_TOTAL_LINES}`);
-if (coreTotal > MAX_CORE_LINES) {
-  violations.push(`Core runtime lines ${coreTotal} exceeds v0.4 budget ${MAX_CORE_LINES}`);
-}
-if (controlTotal > MAX_CONTROL_PLANE_LINES) {
-  violations.push(
-    `Control-plane lines ${controlTotal} exceeds v0.5 budget ${MAX_CONTROL_PLANE_LINES}`,
-  );
+if (total > MAX_TOTAL_LINES) {
+  violations.push(`runtime lines ${total} exceed hard ceiling ${MAX_TOTAL_LINES}`);
+} else if (total > TARGET) {
+  console.warn(`Above design target ${TARGET}: review shared operations and duplication.`);
 }
 if (violations.length > 0) {
   console.error("BUDGET CHECK FAILED:\n" + violations.join("\n"));

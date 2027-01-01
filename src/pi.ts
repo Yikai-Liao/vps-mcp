@@ -34,23 +34,15 @@ const summarize = (v: unknown, target?: string): PiAgentSummary => {
 const WAIT_OPTS = ["target", "timeoutSec", "mode", "tail", "includeSubagents",
   "compact", "verbose"];
 const PI_ALLOWED: Record<string, string[]> = {
-  models: ["target", "cwd", "refresh"],
+  providers: ["target", "cwd", "refresh"],
+  models: ["target", "provider", "cwd", "refresh"],
   list: ["target", "includeArchived", "status", "cwd", "limit", "verbose"],
   status: ["target", "tail", "includeSubagents"], subagent: ["target", "tail"],
   wait: WAIT_OPTS,
-  spawn: ["target", "cwd", "labels", "autoApprove", "key", "model", "thinking", "title",
-    "prompt", "background", "workspaceId", "worktree", "wait", ...WAIT_OPTS],
-  send: ["behavior", "wait", ...WAIT_OPTS], steer: ["wait", ...WAIT_OPTS],
-  followUp: ["wait", ...WAIT_OPTS],
-  configure: ["target", "model", "thinking", "title", "labels", "autoApprove"],
-  permit: ["target", "all", "requestId", "behavior", "selectedActionId", "updatedInput",
-    "message"],
-  stop: ["target", "delete", "archive"],
 };
 export class PiSupervisor {
   private readonly clients = new Map<string, Client>();
   private readonly agentTargets = new Map<string, string>();
-  private readonly managedAutoApprove = new Map<string, Client>();
   constructor(
     private readonly config: AppConfig,
     private readonly deps?: { driverFactory?: (endpoint: string, target?: string) => any },
@@ -65,6 +57,7 @@ export class PiSupervisor {
   }
   private clientFor(rawTarget?: unknown): { target: string; client: Client } {
     const target = normTarget(rawTarget, this.config), existing = this.clients.get(target);
+    if (target.includes("/") || target.includes("\\")) throw new Error("Invalid agent target");
     if (existing) existing.ensureConnected?.();
     if (existing) return { target, client: existing };
     let rawEndpoint = this.config.paseoEndpoint, password: string | undefined;
@@ -88,20 +81,20 @@ export class PiSupervisor {
       : createLeanHostClient(endpoint, {
           clientId: `vps-mcp-${target}`, clientType: "cli", password,
         });
-    client.subscribe?.((ev: any) => {
-      if (ev.type === "agent_permission_request") {
-        void this.handlePermissionRequest(ev.agentId, ev.request, client).catch(() => false);
-      }
-    });
     this.clients.set(target, client);
     client.ensureConnected?.();
     return { target, client };
   }
-  async handlePermissionRequest(agentId: string, request: any, via?: Client): Promise<boolean> {
-    const client = this.managedAutoApprove.get(agentId);
-    if (!client || (via && via !== client) || request?.type === "question") return false;
-    await client.respondToPermission(agentId, request.requestId, { behavior: "allow" });
-    return true;
+  runTarget(name: string) {
+    const { client, target } = this.clientFor(name);
+    return { client, target, cwd: this.defaultCwdFor(target) };
+  }
+  // Injection is host-wide, not a createAgent flag. Never patch a shared host.
+  async checkPrompt(client: Client) {
+    const { config } = await client.getDaemonConfig();
+    if (config.tools?.enabled !== false || config.mcp?.injectIntoAgents !== false) {
+      throw new Error("Agent host must disable tool injection before submitting prompts");
+    }
   }
   /** Dashboard counts only. A missing Paseo endpoint is not an idle worker. */
   async overview(target: string) {
@@ -196,8 +189,8 @@ export class PiSupervisor {
     };
   }
   async dispatch(method: string, args: unknown[], deadline = Infinity): Promise<unknown> {
-    const idx = ["models", "list", "spawn"].includes(method) ? 0
-      : ["subagent", "send", "steer", "followUp"].includes(method) ? 2 : 1;
+    const idx = ["providers", "models", "list"].includes(method) ? 0
+      : method === "subagent" ? 2 : 1;
     const val = args[idx], allowed = PI_ALLOWED[method];
     if (allowed && val !== undefined) {
       if (!val || typeof val !== "object" || Array.isArray(val)) {
@@ -208,17 +201,30 @@ export class PiSupervisor {
       }
     }
     const opts: Row = { ...obj(val), deadline };
-    if ((method === "wait" || opts.wait) && opts.timeoutSec !== undefined &&
+    if (method === "wait" && opts.timeoutSec !== undefined &&
         (!Number.isFinite(opts.timeoutSec) || opts.timeoutSec < 0)) {
       throw new TypeError("Pi wait timeoutSec must be a finite nonnegative number");
     }
+    if (opts.provider !== undefined &&
+        (typeof opts.provider !== "string" || !opts.provider.trim())) {
+      throw new TypeError("provider must be a nonempty string");
+    }
     switch (method) {
+      case "providers":
       case "models": {
         const { target, client } = this.clientFor(opts.target);
         const cwd = opts.cwd ?? this.defaultCwdFor(target);
         if (opts.refresh) await client.refreshProvidersSnapshot({ cwd });
-        const res = await client.listProviderModels("pi", { cwd });
-        return { target, provider: "pi",
+        if (method === "providers") {
+          const { entries } = await client.getProvidersSnapshot({ cwd });
+          const providers = entries.map(({ provider, label, enabled, status, error }) =>
+            ({ provider, label, enabled, status, error }));
+          return { target, providers };
+        }
+        const provider = opts.provider ?? "pi";
+        const res = await client.listProviderModels(provider, { cwd });
+        if (res.error) throw new Error(res.error);
+        return { target, provider,
           defaultModel: res.models?.find((m) => m.isDefault)?.id ?? null,
           models: res.models ?? [] };
       }
@@ -231,7 +237,8 @@ export class PiSupervisor {
         for (const a of agents) this.remember(a.id, target);
         if (typeof opts.limit === "number") agents = agents.slice(0, Math.max(0, opts.limit));
         return opts.verbose ? agents : agents.map((a) => ({
-          id: a.id, shortId: a.shortId, status: a.status, model: a.model, cwd: a.cwd,
+          id: a.id, shortId: a.shortId, status: a.status, provider: a.provider,
+          model: a.model, cwd: a.cwd,
           title: typeof a.title === "string" ? a.title.slice(0, 80) : a.title,
           updatedAt: a.updatedAt,
         }));
@@ -249,13 +256,6 @@ export class PiSupervisor {
           nextCursor: res.endCursor ?? null, items: res.rows };
       }
       case "wait": return this.wait(args[0] as string | string[], opts);
-      case "spawn": return this.spawn(opts);
-      case "send":
-      case "steer":
-      case "followUp": return this.send(method, String(args[0]), String(args[1]), opts);
-      case "configure": return this.configure(String(args[0]), obj(args[1]));
-      case "permit": return this.permit(String(args[0]), obj(args[1]));
-      case "stop": return this.stop(String(args[0]), obj(args[1]));
       default: throw new Error(`Unsupported vps.pi method: ${method}`);
     }
   }
@@ -272,7 +272,8 @@ export class PiSupervisor {
         const terminal = ["idle", "error", "closed"].includes(status);
         const queue = terminal ? await client.listAgentQueue(raw.id).catch(() => null) : null;
         const unknown = terminal ? !Array.isArray(queue?.items) : !active(status);
-        const settled = !unknown && !pendingCount && queue?.items.length === 0;
+        const settled = !unknown && !pendingCount && queue?.items.length === 0 &&
+          !raw.activeTurn && !raw.nextTurnPending && !raw.backgroundWork?.runningCount;
         return { raw, target, client, status, pendingCount, queue, unknown, settled };
       }));
       const matchedIds = rows.filter(a => a.settled).map(a => a.raw.id);
@@ -313,105 +314,8 @@ export class PiSupervisor {
         matchedIds, attentionIds, unknownIds, agents };
     }
   }
-  private async spawn(input: Row): Promise<Row> {
-    const { target, client } = this.clientFor(input.target);
-    const labels = {
-      ...obj(input.labels), caller: "vps-mcp", target,
-      mcp_auto_approve: String(input.autoApprove !== false),
-      ...(input.key ? { mcp_key: input.key } : {}),
-    };
-    if (input.key) {
-      const dup = (await client.fetchAgentHistory()).entries.map((e) => summarize(e.agent, target))
-        .find((a) => !a.archivedAt && a.labels.mcp_key === input.key);
-      if (dup) {
-        this.remember(dup.id, target);
-        return { ...dup, target, deduplicated: true, createdWorktree: false, agent: dup };
-      }
-    }
-    let model = typeof input.model === "string" ? input.model.replace(/^pi\//, "") : undefined;
-    const suffix = model?.lastIndexOf(":") ?? -1;
-    const thinking = input.thinking ?? (suffix > 0 ? model?.slice(suffix + 1) : undefined);
-    if (suffix > 0) model = model?.slice(0, suffix);
-    const req: Row = {
-      provider: "pi", model, cwd: input.cwd ?? this.defaultCwdFor(target), title: input.title,
-      thinkingOptionId: thinking, initialPrompt: input.prompt, labels,
-      background: input.background ?? false,
-    };
-    let raw: Row, workspaceId = input.workspaceId ?? null, createdWorktree = false;
-    if (input.worktree) {
-      const res = await client.createWorkspace({
-        source: typeof input.worktree === "object" ? input.worktree : { cwd: req.cwd },
-        title: input.title, agent: req,
-      });
-      if (!res.agent) throw new Error(res.error ?? "Workspace creation failed");
-      raw = res.agent as Row; workspaceId = res.workspace?.id ?? null; createdWorktree = true;
-    } else if (!workspaceId) {
-      const ws = await client.fetchWorkspaces();
-      workspaceId = ws.entries.find((w) => w.workspaceDirectory === req.cwd)?.id ?? null;
-      raw = (await client.createAgent({ ...req, workspaceId: workspaceId ?? undefined })) as Row;
-    } else raw = (await client.createAgent({ ...req, workspaceId })) as Row;
-    const agent = summarize(raw, target);
-    this.remember(agent.id, target);
-    if (input.autoApprove !== false) this.managedAutoApprove.set(agent.id, client);
-    const res = { id: agent.id, shortId: agent.shortId, target, status: agent.status,
-      cwd: agent.cwd, workspaceId, deduplicated: false, createdWorktree, agent };
-    return input.wait ? { ...res, wait: await this.wait(agent.id, { ...input, target }) } : res;
-  }
-  private async send(method: string, id: string, prompt: string, opts: Row) {
-    const { raw, target, client } = await this.resolve(id, opts.target);
-    const behavior = method === "steer" ? "steer"
-      : method === "followUp" ? "queue" : opts.behavior ?? "steer";
-    const r = await client.sendAgentMessage(String(raw.id), prompt,
-      { activeTurnBehavior: behavior });
-    const res = { id: raw.id, shortId: String(raw.id).slice(0, 7), target, behavior,
-      deliveryStatus: r.deliveryStatus ?? "sent", messageId: r.messageId };
-    return opts.wait ? { ...res, wait: await this.wait(String(raw.id), { ...opts, target }) } : res;
-  }
-  private async configure(id: string, patch: Row) {
-    const { raw, target, client } = await this.resolve(id, patch.target);
-    if (patch.model !== undefined) await client.setAgentModel(String(raw.id), patch.model,
-      { expectedProvider: "pi" });
-    if (patch.thinking !== undefined) await client.setAgentThinkingOption(String(raw.id),
-      patch.thinking, { expectedProvider: "pi" });
-    if (patch.title !== undefined || patch.labels || patch.autoApprove !== undefined) {
-      const labels = { ...obj(raw.labels), ...obj(patch.labels) };
-      if (patch.autoApprove !== undefined) labels.mcp_auto_approve = String(patch.autoApprove);
-      await client.updateAgent(String(raw.id),
-        { ...(patch.title !== undefined ? { name: patch.title } : {}), labels });
-    }
-    const updated = summarize((await client.fetchAgent(String(raw.id)))?.agent ?? raw, target);
-    if (updated.autoApprove) this.managedAutoApprove.set(updated.id, client);
-    else this.managedAutoApprove.delete(updated.id);
-    return { id: updated.id, shortId: updated.shortId, target, agent: updated };
-  }
-  private async permit(id: string, opts: Row) {
-    const { raw, target, client } = await this.resolve(id, opts.target);
-    const pending = Array.isArray(raw.pendingPermissions) ? raw.pendingPermissions : [];
-    const chosen = opts.all ? pending : pending.filter((i: Row) =>
-      !opts.requestId || String(i.id).startsWith(String(opts.requestId)));
-    if (!chosen.length) throw new Error("No matching pending permission request");
-    const resolvedRequestIds = await Promise.all(chosen.map(async (item: Row) => {
-      await client.respondToPermissionAndWait(String(raw.id), String(item.id),
-        { behavior: opts.behavior, selectedActionId: opts.selectedActionId,
-          updatedInput: opts.updatedInput, message: opts.message }, 8000);
-      return String(item.id);
-    }));
-    return { id: raw.id, shortId: String(raw.id).slice(0, 7), target,
-      behavior: opts.behavior, resolvedRequestIds };
-  }
-  private async stop(id: string, opts: Row) {
-    const { raw, target, client } = await this.resolve(id, opts.target);
-    if (!["closed", "idle", "error"].includes(String(raw.status)))
-      await client.cancelAgent(String(raw.id));
-    this.managedAutoApprove.delete(String(raw.id));
-    if (opts.delete) await client.deleteAgent(String(raw.id));
-    else if (opts.archive) await client.archiveAgent(String(raw.id));
-    else return { id: raw.id, shortId: String(raw.id).slice(0, 7), target, status: "stopped" };
-    return { id: raw.id, shortId: String(raw.id).slice(0, 7), target,
-      status: opts.delete ? "deleted" : "archived" };
-  }
   close(): void {
     for (const c of this.clients.values()) void c.close?.();
-    this.clients.clear(); this.managedAutoApprove.clear();
+    this.clients.clear();
   }
 }

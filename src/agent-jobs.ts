@@ -1,9 +1,13 @@
-import { mkdir, open, readdir, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { constants } from "node:fs";
+import { access, mkdir, open, readdir, realpath, stat, statfs } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { jobOutput, readLog } from "./job-output.ts";
+import { jobRequest } from "./job-request.ts";
 import {
-  asRecord, clamp, defaultCwd, gitWorktree, num, str, writeAtomicBytes, type Params,
+  asRecord, defaultCwd, gitWorktree, num, str, writeAtomicBytes, type Params,
 } from "./agent-fs.ts";
 export interface JobMeta {
+  strictHeavy?: boolean;
   id: string; key?: string; cwd: string; cmd: string; pid: number; pgid: number;
   startSec: number; worktreeRepo?: string; worktreeLane?: string; createdAt: number;
 }
@@ -56,11 +60,31 @@ const stringArgs = (raw: unknown): string[] | null =>
     ? (raw as string[]) : null;
 export const formatArgvDisplay = (argv: string[]): string =>
   argv.map((a) => (/[\s"'\\]/.test(a) || a === "" ? JSON.stringify(a) : a)).join(" ");
+async function checkDisk(path: string): Promise<void> {
+  let dir: string;
+  try { dir = await realpath(path); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT" || path === dirname(path)) throw e;
+    return checkDisk(dirname(path));
+  }
+  const fsType = (await statfs(dir)).type >>> 0;
+  if (/^\/tmp(?:\/|$)/.test(dir) || fsType === 0x01021994 || fsType === 0x858458f6) {
+    throw new Error("strictHeavy requires disk-backed TMPDIR outside /tmp");
+  }
+}
 export async function resolveExecArgv(m: Params, command: string): Promise<string[]> {
   const base = stringArgs(m.argv) ?? ["bash", "-lc", command];
-  if (m.heavy === true) {
+  if (m.heavy === true || m.strictHeavy === true) {
     const heavyBin = process.env.VPS_HEAVY_BUILD_CMD?.trim() || "/usr/local/bin/heavy-build";
-    if (await stat(heavyBin).then((s) => s.isFile()).catch(() => false)) {
+    const exists = await stat(heavyBin).then(s => s.isFile()).catch(() => false);
+    if (m.strictHeavy === true) {
+      const executable = exists && await access(heavyBin, constants.X_OK).then(
+        () => true, () => false,
+      );
+      if (!executable) throw new Error("strictHeavy requires executable heavy-build");
+      return [resolve(heavyBin), "--", ...base];
+    }
+    if (exists) {
       return [heavyBin, "--", ...base];
     }
   }
@@ -86,16 +110,18 @@ async function snapshot(id: string, tailLines: number): Promise<Record<string, u
     exitCode, reachability: "ok", elapsedMs: Math.max(0, (finishedMs ?? Date.now()) - started),
     worktreeRepo: meta.worktreeRepo ?? "", worktreeLane: meta.worktreeLane ?? "",
   };
+  if (status === "failed" && exitCode === null) {
+    out.error = "job outcome unknown: missing exit record";
+  }
   if (tailLines > 0) {
-    const bytes = await Bun.file(join(jobDir(id), "output.log"))
-      .bytes().catch(() => new Uint8Array(0));
-    const lines = new TextDecoder().decode(bytes).split("\n");
-    out.logTail = (lines.length > tailLines ? lines.slice(-tailLines) : lines).join("\n");
-    out.logBytes = bytes.byteLength;
+    const log = await readLog(join(jobDir(id), "output.log")).catch(() => null);
+    out.logTail = (log?.text ?? "").split("\n").slice(-tailLines).join("\n");
+    out.logBytes = log?.totalBytes ?? 0;
   }
   return out;
 }
 async function procExec(m: Params): Promise<unknown> {
+  if (m.strictHeavy === true) throw new Error("strictHeavy requires job.spawn");
   let sec = num(m.timeoutSec, 18);
   if (sec < 1 || sec > 18) sec = 18;
   const started = Date.now(), argv = await resolveExecArgv(m, str(m, "cmd"));
@@ -127,8 +153,21 @@ async function withSpawnLock<T>(fn: () => Promise<T>): Promise<T> {
   await prev;
   try { return await fn(); } finally { release(); }
 }
+async function replayJob(id: string) {
+  // Another agent may have won the claim and still be publishing metadata.
+  for (let i = 0; i < 25; i++) {
+    const row = await snapshot(id, 0);
+    if (!row.error) return { ...row, deduplicated: true };
+    if (row.pid) break;
+    await Bun.sleep(20);
+  }
+  throw new Error(`requestId outcome unknown for job ${id}; not redispatched`);
+}
 async function spawnJob(m: Params): Promise<unknown> {
   return withSpawnLock(async () => {
+    const request = jobRequest(activeJobsDir, m);
+    const replay = await request?.lookup();
+    if (replay) return replayJob(replay);
     let command = str(m, "cmd"), cwd = str(m, "cwd"), worktreeRepo = "", worktreeLane = "";
     const key = str(m, "key");
     if (!command) {
@@ -140,21 +179,38 @@ async function spawnJob(m: Params): Promise<unknown> {
       const wt = asRecord(m.worktree);
       worktreeRepo = str(wt, "repo"); worktreeLane = str(wt, "lane");
       if (!worktreeRepo || !worktreeLane) throw new Error("worktree repo and lane required");
-      cwd = (await gitWorktree(worktreeRepo, worktreeLane, str(wt, "baseRef"), "ensure")).path!;
     }
-    cwd = defaultCwd(cwd);
+    if (m.strictHeavy !== undefined && typeof m.strictHeavy !== "boolean") {
+      throw new Error("strictHeavy must be boolean");
+    }
+    const strictHeavy = m.strictHeavy === true;
+    const env = buildJobEnv(m.env);
+    const argv = await resolveExecArgv(m, str(m, "cmd"));
+    if (strictHeavy) await checkDisk(resolve(activeJobsDir));
     if (key) {
       for (const existing of await jobIds()) {
         const meta = await readMeta(existing).catch(() => null);
         if (meta && meta.key === key && isGroupAlive(meta.pgid)) {
-          return { ...(await snapshot(existing, 0)), deduplicated: true };
+          if (strictHeavy && !meta.strictHeavy) throw new Error("key conflicts with strictHeavy");
+          return replayJob(await request?.claim(existing) ?? existing);
         }
       }
     }
-    const env = buildJobEnv(m.env), argv = await resolveExecArgv(m, str(m, "cmd"));
     const id = `${BigInt(Date.now()) * 1000000n + BigInt(++spawnSeq % 1000000)}-${process.pid}`;
+    const winner = await request?.claim(id);
+    if (winner) return replayJob(winner);
+    if (worktreeRepo) {
+      const base = str(asRecord(m.worktree), "baseRef");
+      cwd = (await gitWorktree(worktreeRepo, worktreeLane, base, "ensure")).path!;
+    }
+    cwd = defaultCwd(cwd);
     const dir = jobDir(id);
     await mkdir(dir, { recursive: true });
+    if (strictHeavy) {
+      await checkDisk(dir);
+      env.TMPDIR = join(await realpath(dir), "tmp");
+      await mkdir(env.TMPDIR, { mode: 0o700 });
+    }
     const fh = await open(join(dir, "output.log"), "a", 0o600);
     const stdin = typeof m.stdin === "string"
       ? new TextEncoder().encode(m.stdin) : ("ignore" as const);
@@ -165,7 +221,7 @@ async function spawnJob(m: Params): Promise<unknown> {
     proc.unref();
     const now = Date.now();
     const meta: JobMeta = {
-      id, ...(key ? { key } : {}), cwd, cmd: command, pid: proc.pid, pgid: proc.pid,
+      id, strictHeavy, ...(key ? { key } : {}), cwd, cmd: command, pid: proc.pid, pgid: proc.pid,
       startSec: Math.floor(now / 1000), ...(worktreeRepo ? { worktreeRepo } : {}),
       ...(worktreeLane ? { worktreeLane } : {}), createdAt: now,
     };
@@ -252,19 +308,22 @@ async function waitJobs(m: Params): Promise<unknown> {
 export async function handleJobs(method: string, m: Params): Promise<unknown> {
   switch (method) {
     case "proc.exec": return procExec(m);
+    case "job.submit":
+    case "job.lookup": {
+      if (m.requestId === undefined) throw new Error("requestId required");
+      if (method === "job.submit") return spawnJob(m);
+      const id = await jobRequest(activeJobsDir, m)!.lookup(false);
+      return id ? replayJob(id) : null;
+    }
     case "job.spawn": return spawnJob(m);
     case "job.list": return listJobs(m);
     case "job.status": {
       if (!str(m, "id")) throw new Error("id required");
       return snapshot(str(m, "id"), num(m.tailLines, 0));
     }
-    case "job.logs": {
-      const id = str(m, "id"), bytes = await Bun.file(join(jobDir(id), "output.log")).bytes();
-      const offset = clamp(num(m.offset, 0), 0, bytes.byteLength);
-      const end = Math.min(bytes.byteLength, offset + clamp(num(m.limit, 65536), 1, 65536));
-      return { id, text: new TextDecoder().decode(bytes.subarray(offset, end)),
-        totalBytes: bytes.byteLength, nextOffset: end === bytes.byteLength ? -1 : end };
-    }
+    case "job.summary":
+    case "job.logs":
+      return jobOutput(join(jobDir(str(m, "id")), "output.log"), m, method === "job.summary");
     case "job.wait": return waitJobs(m);
     case "job.cancel": {
       const id = str(m, "id"), meta = await readMeta(id);
