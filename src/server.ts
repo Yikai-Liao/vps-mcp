@@ -1,4 +1,4 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { makeMcpServer, tool } from "./mcp.ts";
 import { z } from "zod";
 import { loadConfig, type AppConfig } from "./config.ts";
 import { createFleetHubApp } from "./enroll.ts";
@@ -25,15 +25,12 @@ export function createVpsMcpApp(
   const operations = new Operations(config, hub, targets, pi);
   const { runner } = operations;
   const localFleet = createFleetHubApp(config, { oauth, targets, pi });
-  const makeMcpServer = (): McpServer => {
-    const server = new McpServer({ name: "vps-mcp", version: "1.0.0" });
-    server.tool(
+  const codemode = tool(
       "codemode", CODEMODE_DOC,
-      {
+      z.object({
         code: z.string(), inputs: z.record(z.string(), z.unknown()).optional(),
         timeout_ms: z.number().optional(), max_output_bytes: z.number().int().min(1024).optional(),
-      },
-      { readOnlyHint: false, idempotentHint: false, destructiveHint: true, openWorldHint: true },
+      }),
       async ({ code, inputs, timeout_ms, max_output_bytes }) => {
         const res = (await runner.run(code, {
           inputs, timeoutMs: timeout_ms, maxOutputBytes: max_output_bytes,
@@ -56,9 +53,8 @@ export function createVpsMcpApp(
         }
         return { content: [{ type: "text", text: res.output || "(empty result)" }, ...imgs] };
       },
+      { readOnlyHint: false, idempotentHint: false, destructiveHint: true, openWorldHint: true },
     );
-    return server;
-  };
   const handleFetch = async (
     req: Request, serverRef?: Bun.Server<{ nodeId: string; laneId: string }>,
   ): Promise<any> => {
@@ -100,6 +96,9 @@ export function createVpsMcpApp(
     }
     const oauthResponse = await oauth.handleRequest(req, url);
     if (oauthResponse) return oauthResponse;
+    if (url.pathname === "/mcp" && req.method !== "POST") {
+      return new Response(null, { status: 405, headers: { allow: "POST" } });
+    }
     const native = url.pathname === "/v1/operations";
     if (req.method !== "POST" || (!native && url.pathname !== "/mcp" && url.pathname !== "/")) {
       return new Response("Not found", { status: 404 });
@@ -107,7 +106,9 @@ export function createVpsMcpApp(
     if (config.authMode === "none" && (!["127.0.0.1", "localhost", "[::1]"].includes(
       url.hostname,
     ) || req.headers.has("origin"))) return jsonError("Loopback client required", 403);
-    if (!(await oauth.verifyBearerCluster(req))) return oauth.unauthorizedResponse();
+    const mcp = url.pathname === "/mcp";
+    const role = mcp ? await oauth.mcpRole(req) : await oauth.verifyBearerCluster(req) && "fleet";
+    if (!role) return oauth.unauthorizedResponse(mcp);
     if (native) {
       if (req.headers.has("origin") || !req.headers.get("content-type")?.startsWith(
         "application/json",
@@ -134,9 +135,10 @@ export function createVpsMcpApp(
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, enableJsonResponse: true,
     });
-    const mcpServer = makeMcpServer();
+    const mcpServer = makeMcpServer(role === "fleet" ? codemode : undefined,
+      mcp ? config.memory : undefined);
     await mcpServer.connect(transport);
-    try { return await transport.handleRequest(req, { parsedBody: await req.json() }); }
+    try { return await transport.handleRequest(req); }
     finally { await mcpServer.close(); }
   };
   const close = async (): Promise<void> => {

@@ -1,6 +1,6 @@
-import { createHash, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 export interface PeerConfig {
   readonly id: string; readonly endpoints?: readonly string[];
   readonly localSocket?: string; readonly token?: string;
@@ -8,7 +8,29 @@ export interface PeerConfig {
   readonly defaultCwd?: string; readonly heavyBuildCmd?: string;
   readonly tier?: "trusted" | "shared"; readonly hostname?: string;
 }
+export interface MemoryConfig {
+  url: string; ca: string; token: string; passphrase?: string;
+}
+function loadMemory(path: string, oauth: boolean, admin: string): MemoryConfig {
+  try {
+    if (!isAbsolute(path)) throw Error();
+    const file = lstatSync(path);
+    if (!file.isFile() || (file.mode & 0o7777) !== 0o600) throw Error();
+    const { url, caFile, token, passphrase } = JSON.parse(readFileSync(path, "utf8"));
+    const u = new URL(url);
+    if (u.protocol !== "https:" || url !== u.origin + "/mcp" || !isAbsolute(caFile) ||
+      typeof token !== "string" || !/^\S{40,}$/.test(token) || token === admin) throw Error();
+    if (oauth || passphrase !== undefined) {
+      if (typeof passphrase !== "string" || !/^\S{32,}$/.test(passphrase) ||
+        passphrase === token || passphrase === admin) throw Error();
+    }
+    const ca = readFileSync(caFile, "utf8");
+    if (!new X509Certificate(ca).ca) throw Error();
+    return { url, ca, token, passphrase: oauth ? passphrase : undefined };
+  } catch { throw Error("Invalid VPS_MCP_MEMORY_FILE or CA"); }
+}
 export interface AppConfig {
+  readonly memory?: MemoryConfig;
   readonly host: string; readonly mcpHosts: readonly string[]; readonly port: number;
   readonly fleetHost: string; readonly fleetPort: number;
   readonly llmGuardHosts: readonly string[]; readonly llmGuardPort: number;
@@ -70,6 +92,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     } catch {}
   }
   return {
+    memory: env.VPS_MCP_MEMORY_FILE
+      ? loadMemory(env.VPS_MCP_MEMORY_FILE, authMode === "oauth", adminSecret) : undefined,
     recipesFile: env.VPS_MCP_RECIPES_FILE?.trim() || undefined,
     host, mcpHosts: [...new Set([host, ...meshHosts])], port: Number(env.VPS_MCP_PORT || 8790),
     fleetHost: env.FLEET_HUB_HOST?.trim() || "127.0.0.1",

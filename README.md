@@ -17,9 +17,44 @@ configuration keys, environment variables, tool names and release filenames.
 
 **Trusted clients only.** A Hub script has the full privileges of the service account, including file and network access. A worker deadline is not a sandbox and does not cancel work already dispatched. Keep the service on loopback or behind authenticated HTTPS. `VPS_MCP_AUTH_MODE=none` is only for isolated loopback use. Keep the Hub data directory private on local disk; it contains receipts, agent results and OAuth data. Use the same Hub and data directory for recovery, not a different replica.
 
-- **Antigravity CLI**: `agy mcp add --type http fleet https://hub.example/mcp` and authenticate with the Hub. Only one MCP tool, `codemode`, is advertised.
+- **Antigravity CLI**: `agy mcp add --type http fleet https://hub.example/mcp` and authenticate with the Hub. By default the only MCP tool is `codemode`.
 - **Gemini app**: where custom MCP apps are [available for the account](https://support.google.com/gemini/answer/17209137), configure the public HTTPS `/mcp` URL and [OAuth](https://developers.google.com/connected-apps/mcp/oauth). Check the exact client redirect, issuer, consent, tool listing and a read-only call before enabling writes. A private hostname or a local Pi token is not an OAuth setup. This route has not been verified with a live Gemini account.
 - **Pi**: use the companion extension from `pi-kit` with `PI_VPS_URL=https://hub.example` and `PI_VPS_TOKEN` set to a bearer access token. A native client posts JSON `{ "name": "catalog" }` to `/v1/operations` for schema version 1, then `{ "name": "hosts", "input": {} }` etc. No second evaluator or second MCP Code Mode tool in Pi.
+
+### Optional shared memory on the same `POST /mcp`
+
+Set `VPS_MCP_MEMORY_FILE=/etc/vps-mcp/memory.json` on each Hub replica and restart.
+Use a regular file with mode **0600**, readable by the service user. Example structure
+(replace all placeholders; keep credentials out of environment variables and source control):
+
+```json
+{
+  "url": "https://nas.example:18796/mcp",
+  "caFile": "/etc/vps-mcp/nas-ca.pem",
+  "token": "<dedicated agent-kit memory role bearer, at least 40 characters>",
+  "passphrase": "<independent random OAuth onboarding secret, at least 32 characters>"
+}
+```
+
+Use the NAS certificate's DNS name or IP SAN and absolute paths. Use a private CA PEM,
+not a server key. Never reuse a node token, Fleet admin secret or NAS bearer for onboarding.
+Generate the passphrase from at least 32 random bytes (e.g. hex). Only isolated loopback
+`VPS_MCP_AUTH_MODE=none` may omit it. Invalid configuration fails startup; removing the
+setting and restarting disables memory grants and tools. Changing the passphrase alone
+does not revoke existing tokens; revoke them separately before re-enabling access.
+
+- Fleet OAuth (including existing tokens) and trusted loopback get `codemode` plus
+  `memory_search`, `memory_get`, `memory_put`. Fleet scripts can read service credentials.
+- For a memory-only client, connect to the **same** HTTPS `/mcp`, use a fresh OAuth
+  authorization and enter **only the memory passphrase** in the password field. Requested
+  scopes do not select privileges. Check that only the three memory tools appear.
+  No native operations, dashboard, task or code execution privileges are granted.
+- Search by query/topics, then get the returned ID and use its current version as
+  `base` for a full replacement (0 for new IDs). Never store secrets. Reuse the same
+  `requestId` only to retry an identical write: an 8-second timeout may hide a success.
+  Discovery is local; only individual memory calls contact the fixed NAS HTTPS endpoint.
+
+### Code Mode usage
 
 This replaces `vps.target(...)`, `vps.help(...)` and the positional SDK. Upgrade the Hub and agents before relying on workspace, job receipts or summaries. An old agent can still answer `hostname` but reject `job.submit`. Never retry via an unkeyed fallback.
 

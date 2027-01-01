@@ -9,7 +9,8 @@ interface AuthStateFile {
   legacyOff?: boolean; ver?: number; updatedAt?: string;
 }
 interface SignedPayload {
-  k: "client" | "code" | "access" | "refresh"; iat: number; iatMs?: number; exp?: number;
+  k: "client" | "code" | "access" | "refresh" |
+    "memory-code" | "memory-refresh" | "memory-access"; iat: number; iatMs?: number; exp?: number;
   node?: string; cid?: string; uris?: string[]; uri?: string; cc?: string; sc?: string;
   jti?: string;
 }
@@ -45,6 +46,11 @@ export class OAuthProvider {
       );
     }).immediate();
     if (config.adminSecret) this.knownSecrets.add(config.adminSecret);
+    this.checkDistinct(this.activeSecret());
+  }
+  private checkDistinct(secret: string): void {
+    if (secret && (secret === this.config.memory?.passphrase ||
+      secret === this.config.memory?.token)) throw Error("Memory requires separate credentials");
   }
   close(): void {
     if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
@@ -161,6 +167,7 @@ export class OAuthProvider {
       legacySqlitePresent: existsSync(this.sqlitePath) };
   }
   private writeState(sec: string, revMs: number, legOff: boolean, ver: number): void {
+    this.checkDistinct(sec);
     const cur = this.loadState(), mergedMs = Math.max(revMs, cur.revokedBeforeMs);
     this.knownSecrets.add(cur.secret); this.knownSecrets.add(sec);
     this.lastIatMs = Math.max(this.lastIatMs, mergedMs);
@@ -246,9 +253,11 @@ export class OAuthProvider {
     try {
       const p = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as SignedPayload;
       const st = this.loadState(), now = nowSec(), tokMs = p.iatMs ?? p.iat * 1000;
-      if (p.k !== kind || (p.exp !== undefined && p.exp < now)) return null;
+      if (p.k !== kind || (p.exp !== undefined && p.exp <= now)) return null;
       if (kind !== "client" && st.revokedBeforeMs > 0 && tokMs <= st.revokedBeforeMs) return null;
-      if ((kind === "access" || kind === "refresh") && this.isCodeUsed("rev:" + sha256Hex(raw))) {
+      if (kind.startsWith("memory-") && !this.config.memory?.passphrase) return null;
+      if ((kind.endsWith("access") || kind.endsWith("refresh")) &&
+        this.isCodeUsed("rev:" + sha256Hex(raw))) {
         return null;
       }
       return p;
@@ -288,8 +297,15 @@ export class OAuthProvider {
     if (this.config.replicaUrls?.length) await this.pullFromPeers(sha256Hex(val));
     return this.verifyBearer(req);
   }
-  unauthorizedResponse(): Response {
-    const meta = this.config.publicUrl + "/.well-known/oauth-protected-resource";
+  // Only the exact MCP route may opt into this role. Pull revocations once for both roles.
+  async mcpRole(req: Request): Promise<"fleet" | "memory" | null> {
+    if (await this.verifyBearerCluster(req)) return "fleet";
+    if (!this.config.memory?.passphrase) return null;
+    return this.verifySigned(bearerToken(req) ?? "", "memory-access") ? "memory" : null;
+  }
+  unauthorizedResponse(mcp = false): Response {
+    const meta = this.config.publicUrl + "/.well-known/oauth-protected-resource" +
+      (mcp ? "/mcp" : "");
     return new Response(JSON.stringify({ error: "unauthorized" }), {
       status: 401, headers: { "content-type": "application/json",
         "www-authenticate": `Bearer resource_metadata="${meta}"` },
@@ -359,12 +375,18 @@ export class OAuthProvider {
   }
   async handleRequest(req: Request, url: URL): Promise<Response | null> {
     const path = url.pathname, base = this.config.publicUrl;
+    if (req.method === "GET" && path === "/.well-known/oauth-protected-resource/mcp") {
+      return json({ resource: base + "/mcp", authorization_servers: [base] });
+    }
     if (req.method === "GET" && path === "/.well-known/oauth-protected-resource") {
       return json({ resource: base, authorization_servers: [base] });
     }
     if (req.method === "GET" && path === "/.well-known/oauth-authorization-server") {
       return json({ issuer: base, authorization_endpoint: base + "/oauth/authorize",
         token_endpoint: base + "/oauth/token", registration_endpoint: base + "/oauth/register",
+        revocation_endpoint: base + "/oauth/revoke", response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        token_endpoint_auth_methods_supported: ["none"],
         code_challenge_methods_supported: ["S256"] });
     }
     if (path === "/oauth/internal-sync" && req.method === "POST") {
@@ -377,7 +399,7 @@ export class OAuthProvider {
         return json({ error: "invalid_redirect_uri" }, 400);
       }
       const cid = this.sign({ k: "client", uris, iat: nowSec() });
-      return json({ client_id: cid, redirect_uris: uris }, 201);
+      return json({ client_id: cid, redirect_uris: uris, token_endpoint_auth_method: "none" }, 201);
     }
     if (path === "/oauth/authorize") return this.authorize(req, url);
     if (path === "/oauth/token" && req.method === "POST") return this.exchange(req);
@@ -401,6 +423,7 @@ export class OAuthProvider {
     return null;
   }
   private async authorize(req: Request, url: URL): Promise<Response> {
+    const memoryPass = this.config.memory?.passphrase;
     const form = req.method === "POST" ? await req.formData() : null;
     const get = (k: string): string => String(form?.get(k) ?? url.searchParams.get(k) ?? "");
     if (req.method === "GET") {
@@ -410,18 +433,25 @@ export class OAuthProvider {
         `<input name="code_challenge" value="${escHtml(get("code_challenge"))}">` +
         `<input type="hidden" name="code_challenge_method" ` +
         `value="${escHtml(get("code_challenge_method") || "S256")}">` +
-        `<input name="state" value="${escHtml(get("state"))}"><input name="passphrase">` +
+        `<input name="state" value="${escHtml(get("state"))}">` +
+        "<label>Fleet admin secret (full access including code execution)" +
+        (memoryPass ? " or memory-only passphrase (search, get, put)" : "") +
+        '<input type="password" name="passphrase" autocomplete="off" required></label>' +
         "<button>Authorize</button></form>";
       return new Response(html, { headers: { "content-type": "text/html" } });
     }
-    if (!this.isAdminSecret(get("passphrase"))) return json({ error: "access_denied" }, 403);
+    const pass = String(form?.get("passphrase") ?? "");
+    const memory = memoryPass && safeEqual(pass, memoryPass);
+    if (!memory && !this.isAdminSecret(pass)) return json({ error: "access_denied" }, 403);
     const cid = get("client_id"), uri = get("redirect_uri"), uris = this.resolveClientUris(cid);
     if (!uris || !uris.includes(uri) || get("code_challenge_method") !== "S256") {
       return json({ error: "invalid_request" }, 400);
     }
     const now = nowSec(), jti = randomBytes(12).toString("base64url"), dest = new URL(uri);
-    dest.searchParams.set("code", this.sign({ k: "code", node: this.nodeId(), cid, uri,
-      cc: get("code_challenge"), sc: get("scope"), jti, iat: now, exp: now + 300 }));
+    dest.searchParams.set("code", this.sign({
+      k: memory ? "memory-code" : "code", node: this.nodeId(), cid, uri,
+      cc: get("code_challenge"), sc: memory ? "memory" : get("scope"),
+      jti, iat: now, exp: now + 300 }));
     if (get("state")) dest.searchParams.set("state", get("state"));
     return Response.redirect(dest);
   }
@@ -429,10 +459,11 @@ export class OAuthProvider {
     const form = await req.formData();
     const grant = String(form.get("grant_type") ?? ""), cid = String(form.get("client_id") ?? "");
     const raw = String(form.get(grant === "refresh_token" ? "refresh_token" : "code") ?? "");
-    let scope = "";
+    let scope = "", memory = false;
     if (grant === "authorization_code") {
       await this.pullFromPeers();
-      const p = this.verifySigned(raw, "code");
+      const p = this.verifySigned(raw, "code") ?? this.verifySigned(raw, "memory-code");
+      memory = p?.k === "memory-code";
       if (!p || !p.node || p.cid !== cid || p.uri !== String(form.get("redirect_uri") ?? "") ||
         b64u(String(form.get("code_verifier") ?? "")) !== p.cc || !p.jti) {
         return json({ error: "invalid_grant" }, 400);
@@ -444,7 +475,8 @@ export class OAuthProvider {
     } else if (grant === "refresh_token") {
       const hash = sha256Hex(raw);
       await this.pullFromPeers(hash);
-      const p = this.verifySigned(raw, "refresh");
+      const p = this.verifySigned(raw, "refresh") ?? this.verifySigned(raw, "memory-refresh");
+      memory = p?.k === "memory-refresh";
       if (p) {
         if (p.cid !== cid) return json({ error: "invalid_grant" }, 400);
         scope = p.sc ?? "";
@@ -475,8 +507,10 @@ export class OAuthProvider {
     const now = nowSec(), aTtl = this.config.accessTokenTtlSec ?? 2_592_000;
     const rTtl = this.config.refreshTokenTtlSec ?? 31_536_000;
     return json({
-      access_token: this.sign({ k: "access", cid, sc: scope, iat: now, exp: now + aTtl }),
-      refresh_token: this.sign({ k: "refresh", cid, sc: scope, iat: now, exp: now + rTtl }),
+      access_token: this.sign({ k: memory ? "memory-access" : "access",
+        cid, sc: scope, iat: now, exp: now + aTtl }),
+      refresh_token: this.sign({ k: memory ? "memory-refresh" : "refresh",
+        cid, sc: scope, iat: now, exp: now + rTtl }),
       token_type: "Bearer", expires_in: aTtl, scope,
     });
   }
