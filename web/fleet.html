@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fleet Control Plane</title>
+  <style>
+    body { background:#0b0f17; color:#dbe7f5; font:14px system-ui,sans-serif; margin:0 }
+    main { max-width:1080px; margin:auto; padding:1.2rem }
+    section, .join, details {
+      background:#151b26; padding:1rem; margin:.85rem 0;
+      border:1px solid #2b3547; border-radius:10px
+    }
+    input, textarea, select, button, a {
+      background:#0d121a; color:inherit; padding:.45rem .65rem; border:1px solid #2b3547;
+      border-radius:6px; margin:.2rem .35rem .2rem 0; font:inherit
+    }
+    button { background:#238636; border-color:#2ea043; cursor:pointer; font-weight:600 }
+    button.sec { background:#1f2937; border-color:#374151 }
+    button.danger { background:#9e2a2b }
+    a { background:#175bb7; border-color:#4785dd; font-weight:600; text-decoration:none }
+    a:hover { background:#1f6feb }
+    textarea { width:100%; box-sizing:border-box; min-height:5.5rem; font:12px monospace }
+    .kpi {
+      display:flex; gap:1rem; flex-wrap:wrap; align-items:center; justify-content:space-between
+    }
+    .chips { display:flex; flex-wrap:wrap; gap:.3rem; margin-top:.35rem }
+    .chip { background:#1b2434; border-color:#303d54; font-weight:400; font-size:12px }
+    .chip.act { background:#1f6feb }
+    .grp { border-top:1px solid #242e40; padding:.55rem 0; margin-top:.45rem }
+    .muted { color:#8b949e }
+    .tag {
+      padding:.35rem .6rem; border-radius:6px; margin:.25rem 0; font-size:12px; background:#1e2636
+    }
+    .tag.high { border-left:3px solid #f85149 }
+    .tag.medium { border-left:3px solid #d29922 }
+    pre {
+      background:#0d121a; padding:.7rem; border-radius:8px;
+      overflow:auto; max-height:14rem; font-size:12px
+    }
+    h1 { display:inline; margin:0 }
+  </style>
+</head>
+<body>
+<main>
+  <div class="kpi">
+    <div>
+      <h1>Fleet</h1> <span class="muted">Zero-CDN Virtual LAN & Multi-Path Egress Rescue</span>
+    </div>
+    <a href="/fleet/dashboard" lang="zh-CN">机器状态看板 →</a>
+    <div>
+      <span>Nodes: {{count}}</span> · <span>Sub: {{subscription}}</span>
+      <form style="display:inline" method="post" action="/fleet/logout">
+        {{csrf}}<button class="sec">Logout</button>
+      </form>
+    </div>
+  </div>
+  <div id="toast" role="status"></div>
+  {{joinBox}}
+  <section>
+    <h2>1. LAN Proxy Rescue & Node Switcher (Zero-FlClash)</h2>
+    <div>
+      Target: <select id="tgtSel" onchange="load(this.value)"><option>local</option></select>
+      <button type="button" onclick="setMode('rule')">Rule Mode</button>
+      <button type="button" class="sec" onclick="setMode('global')">Global</button>
+      <button type="button" class="danger" onclick="setMode('direct')">Emergency DIRECT</button>
+      <button type="button" class="sec" onclick="load()">Refresh</button>
+    </div>
+    <p id="netMeta" class="muted">Loading node telemetry...</p>
+    <div id="findings"></div>
+    <div id="groups"></div>
+  </section>
+  <section>
+    <h2>2. Multi-Path Egress Policy (Zone-0 Locked: {{cidrs}})</h2>
+    <textarea id="polJson"></textarea>
+    <div>
+      <button type="button" onclick="savePol(false,false)">Save Policy</button>
+      <button type="button" class="sec" onclick="savePol(true,true)">Dry-Run (mihomo -t)</button>
+      <button type="button" onclick="savePol(true,false)">Transactional Apply to Target</button>
+    </div>
+    <details>
+      <summary>Compiled Mihomo YAML Preview (Vault Redacted)</summary>
+      <pre id="yamlPre"></pre>
+    </details>
+  </section>
+  <section>
+    <h2>3. Stateless OAuth 2.1 Secret & CLI Token Vault</h2>
+    <p id="oaInfo" class="muted">{{oauth}}</p>
+    <div>
+      <input id="oaSec" type="password" placeholder="New HMAC Secret (>=12 chars)"
+        style="min-width:240px">
+      <label><input id="oaRev" type="checkbox" checked> Revoke older tokens</label>
+      <button type="button" onclick="rotOa(false)">Rotate Secret</button>
+      <button type="button" class="sec" onclick="rotOa(true)">Mint Static CLI Token</button>
+    </div>
+    <input id="oaTok" readonly placeholder="Minted Bearer token appears here"
+      style="width:100%;box-sizing:border-box;margin-top:.4rem">
+  </section>
+  <details>
+    <summary><b>4. Clash Subscription & Node Enrollment</b></summary>
+    <form method="post" action="/fleet/subscription">
+      {{csrf}}
+      <input name="url" style="width:100%;box-sizing:border-box" placeholder="https://... Sub URL">
+      <textarea name="raw" placeholder="Or paste Clash proxies YAML"></textarea>
+      <button>Validate & Save</button>
+    </form>
+    <form method="post" action="/fleet/tokens">
+      {{csrf}}
+      <input name="nodeId" placeholder="Node alias">
+      <select name="tier">
+        <option value="trusted">Trusted</option>
+        <option value="shared">Shared</option>
+      </select>
+      <select name="proxyMode">
+        <option value="clash">Domestic CN</option>
+        <option value="direct">Overseas Direct</option>
+      </select>
+      <button>Mint Join Command</button>
+    </form>
+    <ul>{{rows}}</ul>
+  </details>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[c]);
+
+  async function api(url, body) {
+    const response = await fetch(url, body ? {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+    } : {});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || response.statusText);
+    return result;
+  }
+
+  function msg(text, error) {
+    $('toast').textContent = text;
+    $('toast').style.color = error ? '#f85149' : '#3fb950';
+  }
+
+  function proxyGroup(group) {
+    const chips = (group.candidates || []).slice(0, 24).map(candidate => `
+      <button type="button" class="chip${candidate.name === group.now ? ' act' : ''}"
+        data-grp="${esc(group.name)}" data-node="${esc(candidate.name)}">${esc(candidate.name)}${
+          candidate.delayMs ? ` (${esc(candidate.delayMs)}ms)` : ''}</button>`);
+    return `<div class="grp">
+      <div><b>${esc(group.name)}</b>
+        <span class="muted">(${esc(group.type)} · ${esc(group.now)} ·
+          ${esc(group.multiplier || 1)}x${
+          group.delayMs ? ` · ${esc(group.delayMs)}ms` : ''})</span>
+        <button type="button" data-probe="${esc(group.name)}">Probe</button>
+      </div>
+      <div class="chips">${chips.join('')}</div>
+    </div>`;
+  }
+
+  async function load(target = $('tgtSel').value || 'local') {
+    try {
+      const state = await api('/fleet/api/state?target=' + encodeURIComponent(target));
+      $('tgtSel').replaceChildren(...state.targets.map(t => new Option(
+        `${t.name} (${t.online ? 'online' : 'offline'})`,
+        t.name, false, t.name === state.selectedTarget
+      )));
+      const net = state.netStatus || {}, mh = net.mihomo || {};
+      $('netMeta').textContent = mh.running
+        ? `Mihomo ${mh.version} · mode=${mh.mode} · port=${mh.mixedPort}` +
+          ` · TUN=${mh.tunEnabled ? 'on' : 'off'}`
+        : 'No Mihomo on ' + state.selectedTarget;
+      $('findings').innerHTML = (net.findings || []).map(f =>
+        `<div class="tag ${esc(f.severity)}">[${esc(f.code)}] ${esc(f.detail)}</div>`
+      ).join('') || '<span class="muted">No findings.</span>';
+      $('groups').innerHTML = (mh.groups || []).map(proxyGroup).join('');
+      $('polJson').value = JSON.stringify(state.policy, null, 2);
+      $('yamlPre').textContent = state.yamlPreview || '';
+      const oa = state.oauth;
+      if (oa) $('oaInfo').textContent = `HMAC Stateless · fingerprint=${oa.secretFingerprint} ` +
+        `(${oa.secretSource}) · revokedBefore=${oa.revokedBeforeSec}`;
+    } catch (error) { msg(error.message, true); }
+  }
+
+  async function nodeAction(action, options, message) {
+    const target = $('tgtSel').value;
+    try {
+      const result = await api('/fleet/api/node', { target, action, ...options });
+      msg(message(result));
+      await load(target);
+    } catch (error) { msg(error.message, true); }
+  }
+  function setMode(mode) {
+    return nodeAction('mode', { mode }, () => 'Mode ' + mode);
+  }
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const { probe, grp, node } = button.dataset;
+    if (probe) {
+      msg('Probing ' + probe);
+      nodeAction('probe', { group: probe }, () => 'Probed ' + probe);
+    } else if (grp && node) {
+      nodeAction('switch', { group: grp, name: node }, () => 'Switched ' + grp);
+    }
+  });
+
+  async function savePol(apply, dryRun) {
+    try {
+      await api('/fleet/api/policy', { policy: JSON.parse($('polJson').value) });
+      if (apply) {
+        await nodeAction('applyPolicy', { dryRun }, r =>
+          dryRun ? 'mihomo -t OK' : 'Applied ' + r.cfgPath);
+      } else {
+        msg('Saved');
+        await load();
+      }
+    } catch (error) { msg(error.message, true); }
+  }
+  async function rotOa(mint) {
+    try {
+      const result = await api('/fleet/api/oauth', mint ? { mintStatic: true } : {
+        newSecret: $('oaSec').value, revokeExisting: $('oaRev').checked
+      });
+      if (result.accessToken) $('oaTok').value = result.accessToken;
+      msg(mint ? 'Minted CLI token' : 'Rotated secret');
+      await load();
+    } catch (error) { msg(error.message, true); }
+  }
+  load('local');
+</script>
+</body>
+</html>

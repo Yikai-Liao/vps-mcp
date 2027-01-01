@@ -23,9 +23,10 @@ beforeAll(async () => {
   const socket = join(dir, "agent.sock");
   const jobs = join(dir, "jobs");
   binary = join(dir, "fleet-agent");
-  const build = Bun.spawnSync(["go", "build", "-o", binary, "."], {
-    cwd: join(process.cwd(), "agent"), env: { ...process.env, TMPDIR: root },
-  });
+  const build = Bun.spawnSync([
+    process.execPath, "compile", "--trim", "--trim-locales=en",
+    "--no-compile-function-source", "--sourcemap=none", "src/agent.ts", "--outfile", binary,
+  ], { cwd: process.cwd(), env: { ...process.env, TMPDIR: root } });
   if (build.exitCode !== 0) throw new Error(build.stderr.toString());
   child = Bun.spawn([binary, "--socket", socket, "--jobs-dir", jobs]);
   const config = {
@@ -104,7 +105,7 @@ describe("real agent codemode RPC", () => {
     }));
     edgeChild = Bun.spawn([binary, "--hub",
       `ws://127.0.0.1:${http.port}/fleet/ws`, "--node", "edge1", "--token", token], {
-      cwd: join(process.cwd(), "agent"),
+      cwd: workspace,
     });
     let online = false;
     for (let i = 0; i < 150; i++) {
@@ -336,5 +337,64 @@ describe("real agent codemode RPC", () => {
       done: true, waitExpired: false, matched: true,
       matchedJobId: parsed.job.id, matchedLine: "READY",
     });
+  });
+
+  test("enforces t.run timeout headroom, reports logsBytes on truncation, and discovers uncached job targets", async () => {
+    const badRun = await call(`return await t.run("echo hi", { timeoutSec: 30 });`);
+    expect(badRun.ok).toBe(false);
+    expect(badRun.error).toContain("RangeError");
+    expect(badRun.error).toContain("below codemode timeout_ms");
+
+    const loud = await call(`console.log("L".repeat(26000)); return { ok: true };`);
+    expect(loud.ok).toBe(true);
+    const summary = JSON.parse(loud.output);
+    expect(summary.truncated).toBe(true);
+    expect(summary.logCount).toBe(1);
+    expect(summary.logsBytes).toBeGreaterThan(24576);
+
+    // Uncached job target discovery across nodes (simulating Hub restart)
+    const spawned = await call(`return await vps.target("edge1").spawn("printf DISCOVER_ME");`);
+    expect(spawned.ok).toBe(true);
+    const edgeJob = JSON.parse(spawned.output);
+    await call(`await vps.jobs.wait(${JSON.stringify(edgeJob.id)}, { target: "edge1", timeoutSec: 4 });`);
+
+    const { TargetFacade } = await import("../src/target.ts");
+    const freshFacade = new TargetFacade(app.config, app.hub);
+    const discovered = (await freshFacade.dispatch("jobs.get", [edgeJob.id], [])) as any;
+    expect(discovered.target).toBe("edge1");
+    const discoveredLogs = (await freshFacade.dispatch("jobs.logs", [edgeJob.id], [])) as any;
+    expect(discoveredLogs.text).toBe("DISCOVER_ME");
+  });
+
+  test("exposes isolated vps.net / t.net policy SDK and blocks Zone-0 LAN/EasyTier hijacking", async () => {
+    const res = await call(`
+      const help = vps.help("net");
+      await vps.net.upsertLane({
+        id: "STREAM_JP", strategy: "url-test", filter: "(?i)(JP|日本)", localPort: 21018,
+      });
+      await vps.net.upsertRule({
+        type: "DOMAIN-SUFFIX", match: "netflix.com", target: "STREAM_JP",
+      });
+      const violations = [];
+      for (const fn of [
+        () => vps.net.upsertRule({ type: "IP-CIDR", match: "10.146.0.0/24", target: "PROXY" }),
+        () => vps.net.upsertRule({ type: "IP-CIDR", match: "100.64.0.0/10", target: "PROXY" }),
+        () => vps.net.upsertLane({ id: "BAD_PORT", strategy: "select", localPort: 8790 }),
+      ]) {
+        try { await fn(); } catch (e) { violations.push(e.message); }
+      }
+      const policy = await vps.net.policy();
+      await vps.net.removeRule("netflix.com", "DOMAIN-SUFFIX");
+      await vps.net.removeLane("STREAM_JP");
+      return { help, laneIds: policy.lanes.map((l) => l.id), violations };
+    `);
+    expect(res.ok).toBe(true);
+    const parsed = JSON.parse(res.output);
+    expect(parsed.help).toContain("Zone-0 CIDRs");
+    expect(parsed.laneIds).toContain("STREAM_JP");
+    expect(parsed.violations).toHaveLength(3);
+    expect(parsed.violations[0]).toContain("Zone-0 violation");
+    expect(parsed.violations[1]).toContain("Zone-0 violation");
+    expect(parsed.violations[2]).toContain("21000..21099");
   });
 });

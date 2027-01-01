@@ -8,13 +8,14 @@ import { createFleetHubApp } from "../src/enroll.ts";
 import { createVpsMcpApp } from "../src/server.ts";
 import { CodeModeRunner } from "../src/runner.ts";
 
+const repoRoot = join(import.meta.dir, "..");
 const testRoot = join(tmpdir(), "vps-mcp-next-tmp");
 mkdirSync(testRoot, { recursive: true });
 
 const config = loadConfig({
   VPS_MCP_AUTH_MODE: "none",
   VPS_MCP_DATA_DIR: join(testRoot, "e2e-data"),
-  VPS_DEFAULT_CWD: process.cwd(),
+  VPS_DEFAULT_CWD: repoRoot,
 });
 
 describe("behavioral integration", () => {
@@ -172,7 +173,7 @@ describe("behavioral integration", () => {
       });
       const { token } = await tokenResponse.json() as { token: string };
       const enrollProcess = Bun.spawn(["/bin/sh", "scripts/enroll.sh"], {
-        cwd: globalThis.process.cwd(),
+        cwd: repoRoot,
         env: {
           ...globalThis.process.env,
           HOME: home,

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 HOME="${HOME:-/root}"
-PATH="/usr/local/go/bin:/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+PATH="/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME PATH
 
 if [ "${1:-}" != "--apply" ] || [ "$#" -ne 1 ]; then
@@ -34,17 +34,37 @@ install_atomic() {
   install -m 700 "$source" "$temp"
   mv -f "$temp" "$destination"
 }
+
+host_os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case "$(uname -m)" in
+  x86_64|amd64) host_arch=amd64 ;;
+  aarch64|arm64) host_arch=arm64 ;;
+  *) host_arch=unknown ;;
+esac
+
 deps=/opt/vps-mcp/data/deps
-install -d -m 755 "$deps"
+tmp_build=/opt/vps-mcp/data/tmp
+install -d -m 755 "$deps" "$tmp_build"
 for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
   os=${platform%/*}
   arch=${platform#*/}
+  case "$arch" in
+    amd64) bun_arch=x64 ;;
+    *) bun_arch=$arch ;;
+  esac
   output="$deps/fleet-agent-$os-$arch"
-  (cd "$root/agent" && TMPDIR=/opt/vps-mcp/data/tmp CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-    go build -trimpath -ldflags='-s -w' -o "$output.tmp-$$" .)
+  if [ "$os" = "$host_os" ] && [ "$arch" = "$host_arch" ]; then
+    TMPDIR="$tmp_build" bun compile --trim --trim-locales=en \
+      --no-compile-function-source --sourcemap=none \
+      "$root/src/agent.ts" --outfile "$output.tmp-$$"
+  else
+    TMPDIR="$tmp_build" bun compile --no-aot --trim --minify \
+      --target="bun-$os-$bun_arch" "$root/src/agent.ts" --outfile "$output.tmp-$$"
+  fi
   chmod 755 "$output.tmp-$$"
   mv -f "$output.tmp-$$" "$output"
 done
+
 install_atomic "$source_dir/vps-mcp.js" /opt/vps-mcp/vps-mcp.js
 install_atomic "$source_dir/fleet-hub.js" /opt/vps-mcp/fleet-hub.js
 install_atomic "$source_dir/fleet-agent" /opt/vps-mcp/fleet-agent

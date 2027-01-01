@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>机器状态看板 · Fleet</title>
+  <style>
+    :root {
+      --ink: #152941;
+      --muted: #566a80;
+      --line: #e0e7ef;
+      --blue: #255bcc;
+      --green: #08795b;
+      --amber: #975408;
+    }
+    * { box-sizing: border-box }
+    body {
+      margin: 0; background: #f4f7fb; color: var(--ink);
+      font: 15px/1.55 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    h1, h2, p { margin: 0 }
+    h1 { font-size: clamp(23px, 3vw, 30px); letter-spacing: -.025em }
+    h2 { font-size: 19px }
+    svg {
+      width: 1.25em; height: 1.25em; flex: none; fill: none; stroke: currentColor;
+      stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+    }
+    .wrap { width: min(1100px, 92%); margin: auto }
+    .row, .brand, button, a, .label, .badge { display: flex; align-items: center; gap: 8px }
+    .row { justify-content: space-between }
+    nav { background: #102640; color: white }
+    nav .row { min-height: 62px }
+    .brand { font-weight: 700; font-size: 20px; letter-spacing: .01em }
+    .brand svg { width: 29px; height: 29px; color: #70dfd2 }
+    a { text-decoration: none; font-size: 14px; color: #e7eef7; padding: 10px 0 }
+    a:hover { text-decoration: underline }
+    header { margin: 32px 0 20px }
+    small, footer, #updated { font-size: 13px; color: var(--muted) }
+    #updated { margin-top: 4px }
+    button {
+      border: none; padding: 0 15px; min-height: 40px; font: inherit; font-size: 14px;
+      font-weight: 550; cursor: pointer; background: transparent; color: var(--muted);
+      border-radius: 8px; justify-content: center;
+    }
+    button:hover { color: var(--blue) }
+    button:focus-visible, a:focus-visible { outline: 3px solid #5e9dfa; outline-offset: 2px }
+    #refresh { background: var(--blue); color: white; padding: 0 18px; flex: none }
+    #refresh:hover { background: #1b49a9 }
+    #refresh:disabled { cursor: wait; opacity: .75 }
+    @media (prefers-reduced-motion: no-preference) {
+      #refresh:disabled svg { animation: spin 1s linear infinite }
+      @keyframes spin { to { transform: rotate(360deg) } }
+    }
+    .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px }
+    .metric, .list {
+      background: white; border: 1px solid var(--line); border-radius: 15px;
+      box-shadow: 0 3px 9px rgb(25 52 87 / 3%);
+    }
+    .metric { padding: 20px 24px }
+    .label { font-weight: 600; font-size: 14px }
+    .label svg { color: var(--green); width: 21px; height: 21px }
+    .metric:nth-child(2) svg { color: var(--blue) }
+    .metric:nth-child(3) svg { color: #784ac5 }
+    .metric p { font-size: 33px; font-weight: 700; margin: 4px 0 }
+    .metric span { font-size: 18px; font-weight: 500; color: var(--muted) }
+    .metric small { display: block }
+    #notice {
+      padding: 11px 16px; border-radius: 9px; background: #fff0d8; color: #83460d; margin: 16px 0
+    }
+    .toolbar { margin: 28px 0 14px; flex-wrap: wrap }
+    #filters { display: flex; background: #e6edf6; padding: 4px; border-radius: 11px }
+    #filters button { min-height: 34px }
+    #filters [aria-pressed=true] {
+      background: white; color: var(--blue); box-shadow: 0 1px 3px #192e491f
+    }
+    .grid {
+      display: grid; grid-template-columns: 1.25fr .75fr 1.55fr 1.1fr .65fr;
+      align-items: center; gap: 12px; padding: 18px 24px;
+    }
+    .columns { color: var(--muted); font-size: 13px; padding-block: 13px }
+    article { border-top: 1px solid var(--line); overflow-wrap: anywhere }
+    article:hover { background: #f9fbfe }
+    article:last-child { border-radius: 0 0 15px 15px }
+    article b { font-weight: 600 }
+    .badge {
+      width: fit-content; padding: 4px 10px; gap: 6px; font-size: 13px;
+      background: #eef2f6; color: #536479; border-radius: 20px; font-weight: 550;
+    }
+    .badge::before {
+      content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor
+    }
+    .online { color: var(--green); background: #e0f7ee }
+    .offline { color: #ac3c38; background: #fcebea }
+    .detail { display: block; margin-top: 3px }
+    @media (min-width: 821px) {
+      .mobile {
+        position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden
+      }
+    }
+    .good { color: var(--green) }
+    .muted { color: var(--muted) }
+    .warning { color: var(--amber); font-weight: 600 }
+    #empty { padding: 36px 12px; text-align: center; border-top: 1px solid var(--line) }
+    footer { margin: 14px 0 40px }
+    @media (max-width: 820px) {
+      .metric { padding: 14px }
+      .summary { gap: 9px }
+      .columns { display: none }
+      .list { border: none; background: none; box-shadow: none }
+      #empty { border: none }
+      #nodes { display: grid; gap: 12px }
+      article.grid {
+        grid-template-columns: minmax(0,1fr) auto; padding: 16px; border-radius: 12px;
+        background: white; border: 1px solid var(--line); gap: 11px 8px;
+      }
+      article > b { font-size: 17px }
+      .service {
+        display: grid; grid-column: 1 / -1; grid-template-columns: auto 1fr;
+        gap: 8px; font-size: 14px; text-align: right;
+      }
+      .service:first-of-type { border-top: 1px solid var(--line); padding-top: 11px }
+      .mobile { display: inline; color: var(--muted) }
+    }
+    @media (max-width: 620px) {
+      nav .row { min-height: 54px }
+      header { margin: 20px 0 14px }
+      #updated { font-size: 12px }
+      #refresh { padding: 0 13px }
+      .summary { grid-template-columns: 1fr; gap: 0; background: white; border-radius: 12px }
+      .metric {
+        display: grid; grid-template-columns: auto 1fr; padding: 12px 16px;
+        box-shadow: none; border: none; border-radius: 12px;
+      }
+      .metric + .metric { border-top: 1px solid var(--line) }
+      .metric p {
+        grid-area: 1 / 2 / 3 / 3; text-align: right; align-self: center; margin: 0; font-size: 24px
+      }
+      .metric span { font-size: 15px }
+      .metric small { margin: 3px 0 0 29px; font-size: 12px }
+      .toolbar { margin: 22px 0 10px }
+      #filters { width: 100% }
+      #filters button { flex: 1; padding: 0 2px; min-height: 38px }
+    }
+  </style>
+</head>
+<body>
+<nav>
+  <div class="wrap row">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M5 15L10.5 6M13.5 6L19 15M8 18H16"/>
+        <circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/>
+      </svg>
+      Fleet
+    </div>
+    <a href="/fleet">控制台
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12H20M13 5L20 12L13 19"/></svg>
+    </a>
+  </div>
+</nav>
+<main class="wrap">
+  <header class="row">
+    <div>
+      <h1>机器状态看板</h1>
+      <p id="updated" role="status">正在读取状态…</p>
+    </div>
+    <button type="button" id="refresh">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M20 10a8 8 0 1 0 -1 6M20 4V10H14"/>
+      </svg>
+      刷新
+    </button>
+  </header>
+  <p role="alert" id="notice" hidden></p>
+  <section class="summary" aria-label="状态概览">
+    <div class="metric">
+      <div class="label">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21H16M12 17V21"/>
+        </svg>
+        在线机器
+      </div>
+      <p id="machines">—</p><small id="connection"></small>
+    </div>
+    <div class="metric">
+      <div class="label">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/>
+          <path d="M3 12H21"/>
+        </svg>
+        Mihomo 运行中
+      </div>
+      <p id="proxies">—</p><small id="network"></small>
+    </div>
+    <div class="metric">
+      <div class="label">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="4" y="7" width="16" height="13" rx="4"/>
+          <path d="M12 3V7M10 3H14M9 12V14M15 12V14M2 12V15M22 12V15"/>
+        </svg>
+        活跃 Pi Agent
+      </div>
+      <p id="agents">—</p><small id="attention"></small>
+    </div>
+  </section>
+  <div class="row toolbar">
+    <h2>机器列表</h2>
+    <div id="filters" role="group" aria-label="按机器连接状态筛选">
+      <button type="button" data-filter="all" aria-pressed="true">全部</button>
+      <button type="button" data-filter="online" aria-pressed="false">在线</button>
+      <button type="button" data-filter="offline" aria-pressed="false">未连接</button>
+      <button type="button" data-filter="unknown" aria-pressed="false">未知</button>
+    </div>
+  </div>
+  <section class="list" aria-label="各机器状态">
+    <div class="grid columns" aria-hidden="true">
+      <span>机器</span><span>连接状态</span><span>Mihomo 代理</span>
+      <span>Pi Agent</span><span>网络提示</span>
+    </div>
+    <div id="nodes"></div>
+    <p id="empty" class="muted">正在读取机器列表…</p>
+  </section>
+  <footer>
+    旧版节点仅检查 Mihomo 服务是否启动，不代表出口可用。新版显示 AI 代理组所选地区和各组最近延迟的最大值，未主动测速。
+    Pi 单独查询。“未知”表示未取得数据，不能据此判断离线或空闲。
+  </footer>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const statuses = { online: '在线', offline: '未连接', unknown: '未知' };
+  const modes = { global: '全局', rule: '规则', direct: '直连' };
+  const statusOf = node => node.online === null ? 'unknown' : node.online ? 'online' : 'offline';
+  let filter = 'all', snapshot;
+
+  function element(tag, text, className = '') {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    el.className = className;
+    return el;
+  }
+
+  function metric(id, value, total) {
+    $(id).replaceChildren(String(value));
+    if (total != null) $(id).append(element('span', ` / ${total}`));
+  }
+
+  function summary(nodes) {
+    const online = nodes.filter(n => n.online);
+    const offline = nodes.filter(n => n.online === false).length;
+    const unknown = nodes.length - online.length - offline;
+    metric('machines', unknown && unknown === nodes.length ? '—' : online.length, nodes.length);
+    $('connection').textContent = `${offline} 未连接 · ${unknown} 未知`;
+    const proxies = online.filter(n => n.mihomo);
+    const running = proxies.filter(n => n.mihomo.running).length;
+    metric('proxies', proxies.length ? running : '—', online.length || null);
+    $('network').textContent = online.length ? `${proxies.length - running} 停止或不可达 · ` +
+      `${online.length - proxies.length} 未知` : '暂无可用数据';
+    const agents = nodes.filter(n => n.pi).map(n => n.pi);
+    const sum = key => agents.reduce((count, pi) => count + pi[key], 0);
+    metric('agents', agents.length ? sum('active') : '—', sum('total') || null);
+    $('attention').textContent = agents.length
+      ? `${sum('attention')} 待处理 · 已查询 ${agents.length} 台` : '暂无可用数据';
+    $('attention').className = sum('attention') ? 'warning' : '';
+  }
+
+  function service(label, text, tone = 'muted', detail = '') {
+    const box = element('div', '', 'service');
+    const value = element('div', '');
+    value.append(element('span', text, tone));
+    if (detail) value.append(element('small', detail, 'detail'));
+    box.append(element('span', label, 'mobile'), value);
+    return box;
+  }
+
+  function proxy(mh) {
+    if (!mh) return service('Mihomo 代理', '未知');
+    if (mh.serviceOnly) return service('Mihomo 代理', mh.running ? '服务运行中' : '服务已停止',
+      mh.running ? 'good' : 'warning', '旧版 · 仅检查服务');
+    if (!mh.running) return service('Mihomo 代理', '控制器不可达', 'warning');
+    const mode = modes[mh.mode] || '模式未知';
+    const tun = mh.tunEnabled === null ? '未知' : mh.tunEnabled ? '开' : '关';
+    const delay = mh.delayMs ? `${mh.delayMs} ms` : '延迟未知';
+    const status = mh.region ? `运行中 · AI ${mh.region}` : '运行中';
+    return service('Mihomo 代理', status, 'good', `${mode} · TUN ${tun} · ${delay}`);
+  }
+
+  function agent(pi) {
+    if (!pi) return service('Pi Agent', '未知');
+    const status = pi.total ? `${pi.active} 活跃 / ${pi.total} 未关闭` : '暂无打开的会话';
+    return service('Pi Agent', pi.attention ? `${pi.attention} 待处理` : status,
+      pi.attention ? 'warning' : pi.active ? 'good' : 'muted', pi.attention ? status : '');
+  }
+
+  const warnings = {
+    ET_RPC_EXPOSED: 'EasyTier 管理端口对外监听', ET_PEER_LOSS: '节点间丢包',
+    ET_MESH_MISSING: '未发现 EasyTier 网卡', MIHOMO_LAN_OPEN: '7890 监听所有网卡',
+    AI_REGION_DRIFT: 'AI 出口地区不符', HIGH_RATE_EXIT: '高倍率节点',
+    SMALL_UDP_RMEM: 'UDP 接收缓冲偏小', OTHER: '其他网络提示'
+  };
+
+  function row(node) {
+    const article = document.createElement('article');
+    article.className = 'grid';
+    const state = statusOf(node);
+    const notes = node.findings === null ? '未知' : node.findings ? `${node.findings} 类` : '无';
+    article.append(element('b', node.name), element('span', statuses[state], 'badge ' + state),
+      proxy(node.mihomo), agent(node.pi),
+      service('网络提示', notes, node.findings ? 'warning' : 'muted',
+        (node.warnings || []).map(code => warnings[code]).filter(Boolean).join(' · ')));
+    return article;
+  }
+
+  function renderList() {
+    if (!snapshot) return;
+    const shown = snapshot.nodes.filter(n => filter === 'all' || statusOf(n) === filter);
+    $('nodes').replaceChildren(...shown.map(row));
+    $('empty').hidden = shown.length > 0;
+    $('empty').textContent = snapshot.nodes.length ? '没有符合筛选条件的机器' : '暂无机器';
+  }
+
+  $('filters').addEventListener('click', event => {
+    if (!event.target.dataset.filter) return;
+    filter = event.target.dataset.filter;
+    for (const button of $('filters').children) {
+      button.setAttribute('aria-pressed', String(button.dataset.filter === filter));
+    }
+    renderList();
+  });
+
+  function notice(text) {
+    $('notice').hidden = !text;
+    $('notice').textContent = text;
+  }
+
+  async function refresh() {
+    if ($('refresh').disabled) return;
+    $('refresh').disabled = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch('/fleet/api/dashboard', {
+        cache: 'no-store', signal: controller.signal
+      });
+      if (response.status === 403) {
+        location.replace('/fleet/dashboard');
+        return;
+      }
+      if (!response.ok) throw new Error();
+      snapshot = await response.json();
+      const time = new Date(snapshot.checkedAt).toLocaleTimeString('zh-CN', { hour12: false });
+      $('updated').textContent = `${time} 更新 · 每 30 秒刷新`;
+      notice(snapshot.inventory === 'live' ? '' : '无法获取实时连接状态，仅显示已配置的机器。');
+      summary(snapshot.nodes);
+      renderList();
+    } catch {
+      notice(snapshot ? '刷新失败，仍显示上次读取的状态。' : '无法读取数据，请稍后重试。');
+      if (!snapshot) {
+        $('updated').textContent = '尚未更新';
+        $('empty').textContent = '暂无数据';
+      }
+    } finally {
+      clearTimeout(timeout);
+      $('refresh').disabled = false;
+    }
+  }
+  $('refresh').addEventListener('click', refresh);
+  setInterval(() => { if (!document.hidden) refresh(); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  refresh();
+</script>
+</body>
+</html>

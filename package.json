@@ -1,16 +1,17 @@
 {
   "name": "vps-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "bun run src/server.ts",
     "dev:fleet": "bun run src/enroll.ts",
+    "dev:agent": "bun run src/agent.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
     "budget": "bun run scripts/check-budget.ts",
-    "build": "mkdir -p dist && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && (cd agent && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../dist/fleet-agent .)",
-    "build:bin": "mkdir -p dist && bun build --compile --minify --bytecode src/server.ts --outfile dist/vps-mcp-bin"
+    "build": "mkdir -p dist ./tmp && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/server.ts --outfile dist/vps-mcp.js && TMPDIR=${TMPDIR:-./tmp} bun build --minify --target=bun src/enroll.ts --outfile dist/fleet-hub.js && TMPDIR=${TMPDIR:-./tmp} bun compile --trim --trim-locales=en --no-compile-function-source --sourcemap=none src/agent.ts --outfile dist/fleet-agent",
+    "build:bin": "mkdir -p dist ./tmp && TMPDIR=${TMPDIR:-./tmp} bun compile --trim --trim-locales=en src/server.ts --outfile dist/vps-mcp-bin && TMPDIR=${TMPDIR:-./tmp} bun compile --trim --trim-locales=en --no-compile-function-source --sourcemap=none src/enroll.ts --outfile dist/fleet-hub-bin && TMPDIR=${TMPDIR:-./tmp} bun compile --trim --trim-locales=en --no-compile-function-source --sourcemap=none src/agent.ts --outfile dist/fleet-agent"
   },
   "dependencies": {
     "@getpaseo/client": "0.21.2",

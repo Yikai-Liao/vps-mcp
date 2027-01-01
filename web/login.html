@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Fleet LAN Rescue</title>
+  <style>
+    body {
+      background:#0b0f17; color:#e6edf3; display:grid; place-items:center; min-height:100vh;
+      margin:0; font:14px system-ui,sans-serif
+    }
+    main {
+      background:#151b26; padding:1.8rem; border:1px solid #2b3547;
+      border-radius:12px; width:min(360px,90vw); box-sizing:border-box
+    }
+    input, button {
+      width:100%; box-sizing:border-box; padding:.65rem; margin-top:.6rem;
+      background:#0d121a; color:inherit; border:1px solid #2b3547; border-radius:8px
+    }
+    button { background:#238636; border-color:#2ea043; cursor:pointer; font-weight:600 }
+    p { color:#8b949e; margin:.2rem 0 .8rem }
+    .err { color:#f85149; font-size:13px }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Fleet</h1>
+    <p>Zero-CDN LAN & Egress Rescue</p>
+    {{error}}
+    <form method="post" action="/fleet/login">
+      <input type="hidden" name="next" value="{{next}}">
+      <input type="password" name="secret" placeholder="Admin / OAuth Secret" autofocus>
+      <button>Unlock Control Plane</button>
+    </form>
+  </main>
+</body>
+</html>

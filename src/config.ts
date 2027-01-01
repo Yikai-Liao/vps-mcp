@@ -1,12 +1,12 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-
 export interface PeerConfig {
-  readonly id: string; readonly sshHosts: readonly string[]; readonly remoteSocket: string;
-  readonly defaultCwd?: string; readonly heavyBuildCmd?: string; readonly tier?: "trusted" | "shared";
-  readonly hostname?: string;
-  readonly localSocket?: string;
+  readonly id: string; readonly endpoints?: readonly string[];
+  readonly localSocket?: string; readonly token?: string;
+  readonly sshHosts?: readonly string[]; readonly remoteSocket?: string;
+  readonly defaultCwd?: string; readonly heavyBuildCmd?: string;
+  readonly tier?: "trusted" | "shared"; readonly hostname?: string;
 }
 export interface AppConfig {
   readonly host: string; readonly mcpHosts: readonly string[]; readonly port: number;
@@ -21,13 +21,11 @@ export interface AppConfig {
   readonly localNodeId?: string; readonly localAliases?: readonly string[];
   readonly defaultTimeoutMs?: number; readonly maxTimeoutMs?: number;
   readonly accessTokenTtlSec?: number; readonly refreshTokenTtlSec?: number;
-  readonly refreshGraceSec?: number; readonly peersFile?: string; readonly peers?: readonly PeerConfig[];
+  readonly refreshGraceSec?: number; readonly peersFile?: string;
+  readonly peers?: readonly PeerConfig[]; readonly replicaUrls?: readonly string[];
 }
-
 const splitCsv = (raw?: string): string[] =>
   (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-
-/** Loads and validates runtime configuration from environment variables at startup. */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const dataDir = env.VPS_MCP_DATA_DIR?.trim() || "/opt/vps-mcp/data";
   const authMode = env.VPS_MCP_AUTH_MODE === "none" ? "none" : "oauth";
@@ -36,13 +34,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     throw new Error("VPS_MCP_ADMIN_SECRET (>=12 chars) is required when authMode=oauth");
   }
   const meshHosts = splitCsv(env.VPS_MCP_MESH_HOST);
-  let peers: PeerConfig[] = [];
   const peersFile = env.VPS_MCP_PEERS_FILE?.trim() || undefined;
+  let peers: PeerConfig[] = [];
   if (peersFile) {
-    try {
-      const raw = JSON.parse(readFileSync(peersFile, "utf8")) as { peers?: PeerConfig[] };
-      peers = (raw.peers ?? []).filter((peer) => peer?.id && peer.remoteSocket);
-    } catch {}
+    try { peers = JSON.parse(readFileSync(peersFile, "utf8")).peers; }
+    catch { throw new Error("Cannot read or parse VPS_MCP_PEERS_FILE"); }
+    if (!Array.isArray(peers)) throw new Error("VPS_MCP_PEERS_FILE requires a peers array");
+    peers = peers.map((p, i) => {
+      const local = typeof p?.localSocket === "string" && p.localSocket.trim() &&
+        !p.localSocket.includes("\0");
+      const http = Array.isArray(p?.endpoints) && p.endpoints.length && p.endpoints.every(
+        (u) => typeof u === "string" && /^https?:\/\//i.test(u) && URL.canParse(u),
+      );
+      const ssh = typeof p?.remoteSocket === "string" && /^\/[^:\s\0]+$/.test(p.remoteSocket) &&
+        Array.isArray(p.sshHosts) && p.sshHosts.length && p.sshHosts.every(
+          (h) => typeof h === "string" && /^\w[\w@.:-]*$/.test(h),
+        );
+      if (typeof p?.id !== "string" || !p.id.trim() || !(local || http || ssh)) {
+        throw new Error(`VPS_MCP_PEERS_FILE peers[${i}]: invalid id or no valid route`);
+      }
+      return { ...p, localSocket: local ? p.localSocket : undefined,
+        endpoints: http ? p.endpoints : undefined };
+    });
   }
   const host = env.VPS_MCP_HOST?.trim() || "127.0.0.1";
   let cliproxyApiKey = env.VPS_MCP_CLIPROXY_API_KEY?.trim() || "";
@@ -53,27 +66,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     } catch {}
   }
   return {
-    host,
-    mcpHosts: [...new Set([host, ...meshHosts])],
-    port: Number(env.VPS_MCP_PORT || 8790),
+    host, mcpHosts: [...new Set([host, ...meshHosts])], port: Number(env.VPS_MCP_PORT || 8790),
     fleetHost: env.FLEET_HUB_HOST?.trim() || "127.0.0.1",
     fleetPort: Number(env.FLEET_HUB_PORT || 8791),
     llmGuardHosts: [...new Set(["127.0.0.1", ...meshHosts])],
     llmGuardPort: Number(env.FLEET_LLM_GUARD_PORT || 18317),
     publicUrl: (env.VPS_MCP_PUBLIC_URL?.trim() || "http://127.0.0.1:8790").replace(/\/+$/, ""),
-    dataDir,
-    localAgentSocket: env.VPS_AGENT_SOCKET?.trim() || join(dataDir, "agent.sock"),
+    dataDir, localAgentSocket: env.VPS_AGENT_SOCKET?.trim() || join(dataDir, "agent.sock"),
     defaultCwd: env.VPS_DEFAULT_CWD?.trim() || "/root/code",
     heavyBuildCmd: env.VPS_HEAVY_BUILD_CMD?.trim() || "/usr/local/bin/heavy-build",
-    maxJobs: Number(env.VPS_MAX_JOBS || 16),
-    authMode,
-    adminSecret,
+    maxJobs: Number(env.VPS_MAX_JOBS || 16), authMode, adminSecret,
     extraRedirectOrigins: splitCsv(env.VPS_MCP_EXTRA_REDIRECT_ORIGINS),
     paseoEndpoint: env.PASEO_ENDPOINT?.trim() || "http://127.0.0.1:6767",
     cliproxyEndpoint: (env.VPS_MCP_CLIPROXY_ENDPOINT?.trim() || "http://127.0.0.1:8317")
       .replace(/\/+$/, ""),
-    cliproxyMgmtSecret: env.CLIPROXY_MGMT_SECRET?.trim() ?? "",
-    cliproxyApiKey,
+    cliproxyMgmtSecret: env.CLIPROXY_MGMT_SECRET?.trim() ?? "", cliproxyApiKey,
     maxOutputChars: Number(env.VPS_MCP_MAX_OUTPUT_CHARS || 120_000),
     localNodeId: env.VPS_MCP_LOCAL_NODE_ID?.trim() || "local",
     localAliases: splitCsv(env.VPS_MCP_LOCAL_ALIASES),
@@ -81,43 +88,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxTimeoutMs: Number(env.VPS_MCP_MAX_TIMEOUT_MS || 120_000),
     accessTokenTtlSec: Number(env.VPS_MCP_ACCESS_TOKEN_TTL_SEC || 2_592_000),
     refreshTokenTtlSec: Number(env.VPS_MCP_REFRESH_TOKEN_TTL_SEC || 31_536_000),
-    refreshGraceSec: Number(env.VPS_MCP_REFRESH_GRACE_SEC || 300),
-    peersFile, peers,
+    refreshGraceSec: Number(env.VPS_MCP_REFRESH_GRACE_SEC || 300), peersFile, peers,
+    replicaUrls: splitCsv(env.VPS_MCP_REPLICAS).map((u) => u.replace(/\/+$/, "")),
   };
 }
-
-export function sha256Hex(input: string): string {
-  return createHash("sha256").update(input).digest("hex");
-}
-
+export const sha256Hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 export function safeEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a);
-  const bb = Buffer.from(b);
+  const ab = Buffer.from(a), bb = Buffer.from(b);
   return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
-
 export function bearerToken(req: Request): string | null {
-  const h = req.headers.get("authorization") ?? "";
-  const m = /^Bearer\s+(\S+)$/i.exec(h.trim());
-  return m ? m[1] : null;
+  const m = /^Bearer\s+(\S+)$/i.exec((req.headers.get("authorization") ?? "").trim());
+  return m ? m[1]! : null;
 }
-
 export function writeAtomicFile(path: string, content: string, mode = 0o600): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, content, { mode });
-  renameSync(tmp, path);
+  writeFileSync(tmp, content, { mode }); renameSync(tmp, path);
 }
-
-export function jsonRes(body: unknown, status = 200, headers?: Record<string, string>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", ...headers },
+export const jsonRes = (body: unknown, status = 200, headers?: Record<string, string>): Response =>
+  new Response(JSON.stringify(body), {
+    status, headers: { "content-type": "application/json; charset=utf-8", ...headers },
   });
-}
-
-export function escapeHtml(raw: string): string {
-  return raw.replace(/[&<>"']/g, (char) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
-  }[char]!));
-}
+export const escapeHtml = (raw: string): string => raw.replace(/[&<>"']/g, (c) => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!
+));
