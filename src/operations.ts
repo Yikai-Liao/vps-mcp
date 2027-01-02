@@ -272,7 +272,8 @@ export class Operations {
       z.strictObject(discovery), opaque, a => this.pi.dispatch("providers", [a]));
     this.add("models", "Discover a provider's models.",
       z.strictObject({ ...discovery, provider: id }), opaque, a => this.pi.dispatch("models", [a]));
-    this.add("agent_start", "Start one isolated agent turn with a stable key; no auto-approval.",
+    this.add("agent_start", "Start one background turn with a stable key; no auto-approval. " +
+      "Antigravity accepts model '<id>:<effort>' from models[].thinkingOptions.",
       z.strictObject({ ...local, key, provider: id, model: id.optional(), title: str.optional(),
         prompt: str.min(1) }), agent, a => runs().start(a));
     this.add("agent_lookup", "Recover a submitted agent task by key without sending a prompt.",

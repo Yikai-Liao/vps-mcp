@@ -84,5 +84,5 @@ jobs:
           test "$(<COMMIT)" = "$GITHUB_SHA"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "agent-fleet $GITHUB_REF_NAME · Linux x64" \
-            --notes "Built and tested by Actions from $GITHUB_SHA. Optional shared memory on the existing MCP endpoint, with memory-only OAuth grants. Upgrade the serving Hubs; no agent protocol change. Verify SHA256SUMS before unpacking and BINARIES.sha256 before switching. Existing nodes need no re-enrollment." \
+            --notes "Built and tested by Actions from $GITHUB_SHA. Background Paseo tasks and verified Antigravity model:effort selection. Upgrade the serving Hubs; no agent protocol change. Verify SHA256SUMS before unpacking and BINARIES.sha256 before switching. Existing nodes need no re-enrollment." \
             *.tar.gz BINARIES.sha256 COMMIT SHA256SUMS

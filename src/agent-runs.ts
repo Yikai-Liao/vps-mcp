@@ -23,6 +23,8 @@ export interface AgentRun {
   target: string;
   provider: string;
   model?: string;
+  thinkingOptionId?: string;
+  effectiveThinkingOptionId?: string;
   cwd: string;
   state: "queued" | "running" | "completed" | "failed" | "stopped" | "blocked";
   pendingPermissions?: string[];
@@ -40,6 +42,25 @@ type RecordRow = {
 };
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+
+// Pi passes the entire model selector through Fleet. Only Antigravity reserves a suffix;
+// a literal catalog ID (including a colon) always wins over the shorthand.
+async function modelOptions(client: Client, provider: string, cwd: string, model?: string) {
+  if (provider !== "antigravity" || !model?.includes(":")) return { model };
+  const { models, error } = await client.listProviderModels(provider, { cwd });
+  if (error) throw new Error(error);
+  if (models?.some(m => m.id === model)) return { model };
+  const colon = model.lastIndexOf(":");
+  const base = model.slice(0, colon), thinkingOptionId = model.slice(colon + 1);
+  const entry = models?.find(m => m.id === base);
+  if (!entry) throw new Error(`Unknown Antigravity model: ${base}`);
+  const options = entry.thinkingOptions?.map(o => o.id) ?? [];
+  if (!options.includes(thinkingOptionId)) {
+    throw new Error(`Unsupported effort for ${base}: ${thinkingOptionId || "(empty)"}; ` +
+      `available: ${options.join(", ") || "none"}`);
+  }
+  return { model: base, thinkingOptionId };
+}
 
 // One dedicated session, one initial prompt. Read the whole projected window once settled;
 // never attribute an arbitrary tail (or a later manual turn) to the submitted task.
@@ -122,11 +143,16 @@ export class AgentRuns {
     if (previous) return reuse(previous);
     const host = this.pi.runTarget(target);
     await this.pi.checkPrompt(host.client);
+    if (!host.client.supportsBackgroundWorkspaces()) {
+      throw new Error("Paseo host does not support background tasks; update the host");
+    }
+    const selection = await modelOptions(host.client, provider, cwd ?? host.cwd, model);
     // Commit identity before submission. Only the unique insert winner may issue create.
     // The caller-selected UUID also makes an unacknowledged create directly recoverable.
     const id = randomUUID();
     const run: AgentRun = {
-      id, agentId: id, target: host.target, provider, model, cwd: cwd ?? host.cwd, state: "queued",
+      id, agentId: id, target: host.target, provider, ...selection,
+      cwd: cwd ?? host.cwd, state: "queued",
     };
     const insert = this.db.query(`INSERT INTO runs(id,keyHash,digest,promptHash,run)
       VALUES(?,?,?,?,?) ON CONFLICT(keyHash) DO NOTHING`);
@@ -136,8 +162,8 @@ export class AgentRuns {
     let agent: Agent | undefined;
     try {
       const create = host.client.createAgent({
-        agentId: id, idempotencyKey: id, clientMessageId: id, provider, model,
-        cwd: run.cwd, title, initialPrompt: prompt,
+        agentId: id, idempotencyKey: id, clientMessageId: id, provider, ...selection,
+        cwd: run.cwd, title, initialPrompt: prompt, background: true,
         labels: { caller: "vps-mcp", mcp_run: id, mcp_auto_approve: "false" },
         toolPolicy: { preapproved: [], unmatched: "ask" },
         onEvent: snapshot => {
@@ -186,6 +212,7 @@ export class AgentRuns {
         throw new Error(run.error ?? "Task session not confirmed");
       }
       delete run.error;
+      run.effectiveThinkingOptionId = agent.effectiveThinkingOptionId ?? undefined;
       const pending = agent.pendingPermissions?.map(p => p.id) ?? [];
       const busy = agent.status === "running" || agent.status === "initializing" ||
         agent.activeTurn || agent.nextTurnPending || agent.waitingOn ||
@@ -210,6 +237,12 @@ export class AgentRuns {
         const queue = await client.listAgentQueue(run.agentId);
         if (!Array.isArray(queue.items) || queue.items.length) {
           throw new Error("Cannot confirm an empty task queue");
+        }
+        // A requested option is not evidence that the provider actually used it.
+        if (!row.canceled && run.thinkingOptionId &&
+            (agent.model !== run.model || run.effectiveThinkingOptionId !== run.thinkingOptionId)) {
+          throw new Error(`Cannot confirm ${run.model}:${run.thinkingOptionId}; Paseo reports ` +
+            `${agent.model ?? "unknown"}:${run.effectiveThinkingOptionId ?? "unknown"}`);
         }
         result = row.canceled ? { ...run, state: "stopped" }
           : await answer(client, run, row.promptHash);

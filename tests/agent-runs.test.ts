@@ -25,12 +25,13 @@ function fixture() {
   const flags = { tools: { enabled: false }, mcp: { injectIntoAgents: false } };
   const driver = {
     getDaemonConfig: async () => ({ config: flags }),
+    supportsBackgroundWorkspaces: () => true,
     getProvidersSnapshot: async () => ({ entries: [{ provider: "custom", status: "ready" }] }),
     listProviderModels: async (id: string) => ({ models: [{ id, isDefault: true }] }),
     createAgent: async (request: any) => {
       calls.push(request);
       return Object.assign(agent, { id: request.agentId ?? "legacy", labels: request.labels,
-        provider: request.provider });
+        provider: request.provider, model: request.model });
     },
     fetchAgent: async () => ({ agent }),
     fetchAgentTimeline: async (_: string, opts: any) => {
@@ -76,12 +77,67 @@ test("enabled host injection fails closed without sending", async () => {
   expect(calls).toHaveLength(0);
 });
 
+test("never fall back to visible tasks on an older Paseo host", async () => {
+  const { runs, driver, calls } = fixture();
+  driver.supportsBackgroundWorkspaces = () => false;
+  await expect(runs.start(input)).rejects.toThrow("background");
+  expect(await runs.lookup(input.key)).toBeNull();
+  expect(calls).toHaveLength(0);
+});
+
+test("Antigravity effort is model-specific, confirmed and recoverable", async () => {
+  const { runs, driver, agent, open, calls, entries } = fixture();
+  const request = { ...input, provider: "antigravity", model: "gemini-helium:xhigh" };
+  Object.assign(driver, {
+    listProviderModels: async (provider: string, opts: { cwd: string }) => {
+      expect([provider, opts.cwd]).toEqual([request.provider, "/remote"]);
+      return { models: [
+        { id: "gemini-helium", thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+        { id: "other", thinkingOptions: [{ id: "high" }] },
+      ] };
+    },
+  });
+  for (const model of ["other:xhigh", "gemini-helium:", "gemini-helium:typo", "bad:high"]) {
+    await expect(runs.start({ ...request, model })).rejects.toThrow(/Unsupported|Unknown/);
+  }
+  expect(calls).toHaveLength(0);
+  const { id } = await runs.start(request);
+  expect(calls[0]).toMatchObject({ model: "gemini-helium", thinkingOptionId: "xhigh",
+    background: true, initialPrompt: input.prompt });
+  await expect(runs.start({ ...request, model: "gemini-helium" })).rejects.toThrow("key");
+  agent.status = "idle";
+  agent.thinkingOptionId = "xhigh";
+  entries.push({ item: { type: "user_message", clientMessageId: id } },
+    { item: { type: "assistant_message", text: "done" } });
+  const recovered = open().runs;
+  driver.listProviderModels = async () => { throw new Error("offline"); };
+  for (const effective of [undefined, "high"]) {
+    agent.effectiveThinkingOptionId = effective;
+    expect(await recovered.start(request)).toMatchObject({ state: "blocked",
+      error: expect.stringContaining("Cannot confirm") });
+  }
+  agent.effectiveThinkingOptionId = "xhigh";
+  expect(await recovered.result(id)).toMatchObject({ state: "completed", model: "gemini-helium",
+    thinkingOptionId: "xhigh", effectiveThinkingOptionId: "xhigh", output: "done" });
+  expect(calls).toHaveLength(1);
+});
+
+test("a literal Antigravity model ID wins over the effort shorthand", async () => {
+  const { runs, driver, calls } = fixture();
+  const model = "literal:high";
+  driver.listProviderModels = async () => ({ models: [{ id: model, isDefault: true }] });
+  await runs.start({ ...input, provider: "antigravity", model });
+  expect(calls[0].model).toBe(model);
+  expect(calls[0].thinkingOptionId).toBeUndefined();
+});
+
 test("one durable submission across connections, frozen full answer", async () => {
   const { runs, open, calls, entries, agent, pi } = fixture();
   const [a, b] = await Promise.all([runs.start(input), open().runs.start(input)]);
   expect(a.id).toBe(b.id);
   expect(calls[0]).toMatchObject({ agentId: a.id, idempotencyKey: a.id, clientMessageId: a.id,
     initialPrompt: input.prompt, model: input.model, provider: input.provider, cwd: "/remote",
+    background: true,
     toolPolicy: { preapproved: [], unmatched: "ask" }, labels: { mcp_auto_approve: "false" } });
   const steer = pi.dispatch("steer", [agent.id, "no", { target: "edge" }]);
   await expect(steer).rejects.toThrow("Unsupported");
@@ -157,8 +213,9 @@ test("Antigravity: no second prompt or cancel during an open tool, including rec
     cancelAgent: () => mutations.push("cancel"),
     respondToPermission: () => mutations.push("approve"),
   });
-  const request = { ...input, provider: "antigravity" };
+  const request = { ...input, provider: "antigravity", model: "gemini-helium" };
   const { id } = await runs.start(request);
+  expect(calls[0].thinkingOptionId).toBeUndefined();
   agent.status = "idle";
   entries.push({ item: { type: "user_message", clientMessageId: id } },
     { item: { type: "assistant_message", text: "Working" } },

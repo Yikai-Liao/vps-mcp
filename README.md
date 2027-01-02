@@ -113,6 +113,13 @@ return tools.ops.check({suite:'verify', key:'demo-042', timeoutSec:12})
 
 Use `tools.vps.providers({target})` and `tools.vps.models({target,provider})` first. `agent_start({target,provider,model,cwd,prompt,key})` creates a dedicated session; `model` and `cwd` are optional. Each submission can cost money. Both Paseo host flags `tools.enabled` and `mcp.injectIntoAgents` must be explicitly `false`. The Hub never edits them, automatically grants a permission, or sends another prompt, steer or synthetic user message. A live tool in the projected timeline prevents a partial answer from being frozen as complete.
 
+Fleet creates the agent and its dedicated workspace in the background, outside Paseo's
+default lists. Hosts without background support reject new runs. For Antigravity use
+`model: "gemini-helium:xhigh"` or another effort from that model's `thinkingOptions`.
+A literal model ID takes priority. Omit the suffix for provider defaults. The receipt
+distinguishes the requested `thinkingOptionId` from Paseo's `effectiveThinkingOptionId`.
+An unconfirmed selection blocks completion rather than counting as the requested effort.
+
 Recover by `agent_lookup({key})`, then use `agent_status({id})` and `agent_result({id})`. Inspect `blocked` rather than blindly submitting again. `agent_stop({id})` explicitly requests cancellation; check observed settlement. Disconnecting a caller is not cancellation. The Pi external-job bridge is optional and uses native completion notifications. No cloud background wake is assumed.
 
 ## Fleet dashboard
